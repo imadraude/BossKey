@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64 -DBUILD_TESTING=ON
+
+      - name: Build (Release)
+        run: cmake --build build --config Release
+
+      - name: Run core & Windows unit tests
+        run: ctest --test-dir build -C Release --output-on-failure -E bosskey_windows_isolated
+
+      - name: Run isolated desktop cover test (best-effort on headless runner)
+        continue-on-error: true
+        run: ctest --test-dir build -C Release --output-on-failure -R bosskey_windows_isolated
+
+      - name: Package portable ZIP
+        run: cpack --config build/CPackConfig.cmake -C Release -B dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BossKey-win64
+          path: dist/*.zip
+          if-no-files-found: error
