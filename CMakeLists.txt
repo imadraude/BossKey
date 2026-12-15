@@ -15,13 +15,17 @@ add_library(bosskey_win32 INTERFACE)
 target_include_directories(bosskey_win32 INTERFACE include)
 target_link_libraries(bosskey_win32 INTERFACE ole32 user32 shell32 d2d1 dwrite gdi32 gdiplus)
 
-add_custom_target(bosskey_assets
-  COMMAND "${CMAKE_COMMAND}" -E remove_directory
-    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/boss_covers"
-  COMMAND "${CMAKE_COMMAND}" -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/resources/boss_covers"
-    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/boss_covers"
-  VERBATIM)
+add_library(bosskey_live_scenes STATIC
+  src/windows/live_sysadmin_scene.cpp
+  src/windows/workspaces.cpp
+  src/windows/scene_desk.cpp
+  src/windows/console_reports.cpp
+  src/windows/live_sysadmin_commands.cpp
+  src/windows/live_sysadmin_scenes_a.cpp
+  src/windows/live_sysadmin_scenes_b.cpp
+  src/windows/live_sysadmin_scenes_c.cpp
+  src/windows/live_sysadmin_scenes_d.cpp)
+target_link_libraries(bosskey_live_scenes PUBLIC bosskey_win32)
 
 set(BOSSKEY_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 configure_file(
@@ -36,10 +40,10 @@ configure_file(
 add_executable(BossKey WIN32
   src/windows/boss_key_main.cpp
   src/windows/boss_key_form.cpp
+  src/windows/boss_key_form_render.cpp
   "${BOSSKEY_GENERATED_DIR}/boss-key.rc")
 target_include_directories(BossKey PRIVATE resources "${BOSSKEY_GENERATED_DIR}")
-target_link_libraries(BossKey PRIVATE bosskey_win32)
-add_dependencies(BossKey bosskey_assets)
+target_link_libraries(BossKey PRIVATE bosskey_live_scenes)
 if(MSVC)
   target_link_options(BossKey PRIVATE /MANIFEST:NO)
 elseif(MINGW)
@@ -52,15 +56,16 @@ if(BUILD_TESTING)
   target_include_directories(bosskey_tests PRIVATE include)
   add_test(NAME bosskey_core COMMAND bosskey_tests)
 
-  add_executable(bosskey_windows_tests tests/windows_boss_key_tests.cpp)
-  target_link_libraries(bosskey_windows_tests PRIVATE bosskey_win32)
-  add_dependencies(bosskey_windows_tests bosskey_assets)
+  add_executable(bosskey_windows_tests
+    tests/windows_boss_key_tests.cpp
+    src/windows/boss_key_form.cpp
+    src/windows/boss_key_form_render.cpp)
+  target_link_libraries(bosskey_windows_tests PRIVATE bosskey_live_scenes)
   add_test(NAME bosskey_windows COMMAND bosskey_windows_tests)
   add_test(NAME bosskey_windows_isolated COMMAND bosskey_windows_tests --isolated-cover)
 endif()
 
 install(TARGETS BossKey RUNTIME DESTINATION .)
-install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources/boss_covers" DESTINATION .)
 install(FILES LICENSE README.md README.uk.md CHANGELOG.md DESTINATION .)
 
 set(CPACK_GENERATOR "ZIP")

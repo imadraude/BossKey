@@ -48,7 +48,7 @@ inline constexpr IID kIidIFileOpenDialog = {
         {L"Усі файли (*.*)", L"*.*"}
     };
     (void)dlg->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
-    (void)dlg->SetTitle(L"Оберіть зображення для маскування (Boss Key)");
+    (void)dlg->SetTitle(L"Виберіть зображення для робочої сцени");
 
     if (!initial_dir.empty()) {
         std::error_code ec;
@@ -100,12 +100,18 @@ void BossKeySettingsForm::show(HWND anchor,
     exe_path_ = std::move(exe_path);
     allow_capture_ = allow_capture;
     previous_foreground_ = anchor;
+    previous_foreground_pid_ = 0;
+    if (anchor && IsWindow(anchor)) {
+        (void)GetWindowThreadProcessId(anchor, &previous_foreground_pid_);
+    }
 
     ensure_window();
     if (!hwnd_) return;
 
     set_capture_allowed(allow_capture_);
     reload_from_ini();
+    capture_status_.clear();
+    capture_status_error_ = false;
     page_ = Page::settings;
     hovered_id_ = 0;
     pressed_id_ = 0;
@@ -119,6 +125,7 @@ void BossKeySettingsForm::show(HWND anchor,
 
 void BossKeySettingsForm::hide(bool restore_focus) {
     if (!hwnd_) return;
+    KillTimer(hwnd_, kCaptureTimerId);
     const bool had_focus = owns(GetForegroundWindow());
     if (GetCapture() == hwnd_) {
         ReleaseCapture();
@@ -126,12 +133,17 @@ void BossKeySettingsForm::hide(bool restore_focus) {
     pressed_id_ = 0;
     ShowWindow(hwnd_, SW_HIDE);
     if (restore_focus && had_focus && previous_foreground_ && IsWindow(previous_foreground_)) {
-        form_utils::restore_window_foreground(previous_foreground_);
+        DWORD pid = 0;
+        if (GetWindowThreadProcessId(previous_foreground_, &pid) != 0 &&
+            (previous_foreground_pid_ == 0 || pid == previous_foreground_pid_)) {
+            form_utils::restore_window_foreground(previous_foreground_);
+        }
     }
 }
 
 void BossKeySettingsForm::destroy() noexcept {
     if (hwnd_) {
+        KillTimer(hwnd_, kCaptureTimerId);
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
@@ -158,12 +170,6 @@ void BossKeySettingsForm::reload_from_ini() {
     bosskey::IniDocument ini;
     (void)ini.load(settings_path_);
     draft_.load_from_ini(ini);
-    if (draft_.cover_image_path.empty()) {
-        const auto bundled = bosskey::win::resolve_bundled_boss_cover(exe_path_);
-        if (!bundled.empty()) {
-            draft_.cover_image_path = form_utils::to_utf8(bundled.wstring());
-        }
-    }
     set_edit_text(edit_apps_, form_utils::to_wide(draft_.cover_app));
     set_edit_text(edit_image_, form_utils::to_wide(draft_.cover_image_path));
 }
@@ -188,9 +194,9 @@ void BossKeySettingsForm::ensure_window() {
     hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_APPWINDOW,
         kWindowClass,
-        L"Налаштування панічної кнопки (Boss Key)",
+        L"Налаштування BossKey",
         WS_POPUP | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 588, 564,
+        CW_USEDEFAULT, CW_USEDEFAULT, 588, 674,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd_) return;
 
@@ -335,8 +341,9 @@ void BossKeySettingsForm::layout_edits() {
     const float margin = 22.0f;
     const float content_w = dip_w_ - margin * 2.0f;
     const bool is_settings = (page_ == Page::settings);
+    const bool show_img_edit = is_settings && (draft_.cover_style == bosskey::boss_key::CoverStyle::custom_image);
     place(edit_apps_, margin + 8.0f, 223.0f, content_w - 138.0f, 20.0f, is_settings);
-    place(edit_image_, margin + 8.0f, 304.0f, content_w - 204.0f, 20.0f, is_settings);
+    place(edit_image_, margin + 8.0f, 351.0f, content_w - 294.0f, 20.0f, show_img_edit);
     place(edit_search_, margin + 8.0f, 77.0f, content_w - 52.0f, 20.0f, !is_settings);
 }
 
@@ -353,10 +360,12 @@ void BossKeySettingsForm::open_picker_page() {
     draft_.cover_app = form_utils::to_utf8(get_edit_text(edit_apps_));
     selected_selectors_.clear();
     for (const auto& item : bosskey::boss_key::parse_cover_apps(draft_.cover_app)) {
-        selected_selectors_[bosskey::boss_key::ascii_lower(item)] = item;
         if (const auto proc = bosskey::boss_key::extract_process_name(item); !proc.empty()) {
-            selected_selectors_[bosskey::boss_key::ascii_lower("ahk_exe " + proc)] = "ahk_exe " + proc;
-            selected_selectors_[bosskey::boss_key::ascii_lower(proc)] = "ahk_exe " + proc;
+            const std::string normalized = "ahk_exe " + proc;
+            selected_selectors_[bosskey::boss_key::ascii_lower(normalized)] = normalized;
+            selected_selectors_[bosskey::boss_key::ascii_lower(proc)] = normalized;
+        } else {
+            selected_selectors_[bosskey::boss_key::ascii_lower(item)] = item;
         }
     }
     picker_filter_ = PickerFilter::all;
@@ -498,18 +507,43 @@ void BossKeySettingsForm::apply_picker_selection() {
     request_redraw();
 }
 
+void BossKeySettingsForm::capture_current_screen() {
+    const std::filesystem::path capture_dir = !settings_path_.empty()
+        ? (settings_path_.parent_path() / L"boss_user_covers")
+        : (exe_path_.parent_path() / L"boss_user_covers");
+    const auto res = bosskey::win::capture_workspace_scene(capture_dir);
+    if (res) {
+        draft_.cover_image_path = form_utils::to_utf8(res->primary_path.wstring());
+        set_edit_text(edit_image_, res->primary_path.wstring());
+        capture_status_ = L"Знімок збережено. Моніторів: " + std::to_wstring(res->monitor_count) +
+                          L". Файл: " + res->primary_path.filename().wstring();
+        capture_status_error_ = false;
+    } else {
+        capture_status_ = L"Не вдалося зберегти знімок екрана.";
+        capture_status_error_ = true;
+    }
+    if (hwnd_) {
+        ShowWindow(hwnd_, SW_SHOW);
+        (void)form_utils::activate_window_foreground(hwnd_, previous_foreground_);
+        request_redraw();
+    }
+}
+
 void BossKeySettingsForm::save_and_close() {
     draft_.cover_app = form_utils::to_utf8(get_edit_text(edit_apps_));
     draft_.cover_image_path = form_utils::to_utf8(get_edit_text(edit_image_));
+    if (bosskey::boss_key::trim_ascii(draft_.cover_image_path).empty()) {
+        draft_.cover_style = bosskey::boss_key::CoverStyle::live;
+    }
     if (bosskey::boss_key::trim_ascii(draft_.cover_app).empty()) {
         draft_.cover_app = std::string(bosskey::boss_key::kDefaultCoverApps);
     }
     if (!settings_path_.empty() &&
         !bosskey::update_ini_file_preserving(settings_path_, draft_.to_ini_updates())) {
         MessageBoxW(hwnd_,
-                    L"Не вдалося зберегти налаштування у boss_key.ini.\n"
-                    L"Перевірте права запису в каталог програми.",
-                    L"Boss Key", MB_OK | MB_ICONWARNING);
+                    L"Не вдалося зберегти boss_key.ini.\n"
+                    L"Перевірте, чи можна записувати файли в папку BossKey.",
+                    L"BossKey", MB_OK | MB_ICONWARNING);
         return;
     }
     if (on_saved_) {
@@ -527,27 +561,68 @@ void BossKeySettingsForm::handle_click(int id) {
     if (id == kIdModeApp) { draft_.cover_mode = bosskey::boss_key::CoverMode::app_only; request_redraw(); return; }
     if (id == kIdModeImage) { draft_.cover_mode = bosskey::boss_key::CoverMode::image_only; request_redraw(); return; }
     if (id == kIdModeOff) { draft_.cover_mode = bosskey::boss_key::CoverMode::disabled; request_redraw(); return; }
+    if (id == kIdStyleLive) {
+        draft_.cover_style = bosskey::boss_key::CoverStyle::live;
+        layout_edits();
+        request_redraw();
+        return;
+    }
+    if (id == kIdStyleImage) {
+        draft_.cover_style = bosskey::boss_key::CoverStyle::custom_image;
+        layout_edits();
+        request_redraw();
+        return;
+    }
+    if (id == kIdLiveScenePrev) {
+        const int total = bosskey::boss_key::kLiveSceneCount + 1;
+        const int cur = static_cast<int>(draft_.live_scene);
+        draft_.live_scene = bosskey::boss_key::parse_live_scene((cur + total - 1) % total);
+        request_redraw();
+        return;
+    }
+    if (id == kIdLiveSceneNext) {
+        const int total = bosskey::boss_key::kLiveSceneCount + 1;
+        const int cur = static_cast<int>(draft_.live_scene);
+        draft_.live_scene = bosskey::boss_key::parse_live_scene((cur + 1) % total);
+        request_redraw();
+        return;
+    }
+    if (id == kIdLiveSceneAuto) {
+        draft_.live_scene = bosskey::boss_key::LiveSceneKind::auto_cycle;
+        request_redraw();
+        return;
+    }
     if (id == kIdChkMuteAudio) { draft_.mute_audio = !draft_.mute_audio; request_redraw(); return; }
     if (id == kIdChkPauseMedia) { draft_.pause_media = !draft_.pause_media; request_redraw(); return; }
     if (id == kIdChkIndicator) { draft_.show_indicator = !draft_.show_indicator; request_redraw(); return; }
+    if (id == kIdPauseOff) { draft_.game_pause_mode = bosskey::boss_key::GamePauseMode::disabled; request_redraw(); return; }
+    if (id == kIdPauseEsc) { draft_.game_pause_mode = bosskey::boss_key::GamePauseMode::send_escape; request_redraw(); return; }
+    if (id == kIdPauseFreeze) { draft_.game_pause_mode = bosskey::boss_key::GamePauseMode::freeze_process; request_redraw(); return; }
     if (id == kIdPickApps) { open_picker_page(); return; }
+    if (id == kIdCaptureScreen) {
+        if (hwnd_) {
+            ShowWindow(hwnd_, SW_HIDE);
+            SetTimer(hwnd_, kCaptureTimerId, 350, nullptr);
+        }
+        return;
+    }
     if (id == kIdBrowseImg) {
-        std::filesystem::path init_dir;
-        const auto bundled = bosskey::win::resolve_bundled_boss_cover(exe_path_);
-        if (!bundled.empty()) init_dir = bundled.parent_path();
-        const std::wstring chosen = boss_form_detail::pick_image_file_dialog(hwnd_, init_dir);
+        const std::filesystem::path current_image(get_edit_text(edit_image_));
+        const std::wstring chosen = boss_form_detail::pick_image_file_dialog(hwnd_, current_image.parent_path());
         if (!chosen.empty()) {
             draft_.cover_image_path = form_utils::to_utf8(chosen);
             set_edit_text(edit_image_, chosen);
+            capture_status_.clear();
+            capture_status_error_ = false;
             request_redraw();
         }
         return;
     }
     if (id == kIdResetImg) {
-        const auto bundled = bosskey::win::resolve_bundled_boss_cover(exe_path_);
-        const std::wstring w = bundled.wstring();
-        draft_.cover_image_path = form_utils::to_utf8(w);
-        set_edit_text(edit_image_, w);
+        draft_.cover_image_path.clear();
+        set_edit_text(edit_image_, L"");
+        capture_status_.clear();
+        capture_status_error_ = false;
         request_redraw();
         return;
     }
@@ -579,314 +654,6 @@ void BossKeySettingsForm::handle_click(int id) {
     }
 }
 
-void BossKeySettingsForm::ensure_d2d() {
-    if (!d2d_) {
-        (void)D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf());
-    }
-    if (!dwrite_) {
-        (void)DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                  reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()));
-    }
-    if (dwrite_ && !fmt_title_) {
-        auto mk = [&](DWRITE_FONT_WEIGHT w, float sz,
-                      DWRITE_TEXT_ALIGNMENT align,
-                      Microsoft::WRL::ComPtr<IDWriteTextFormat>& out,
-                      bool wrap = false) {
-            if (SUCCEEDED(dwrite_->CreateTextFormat(L"Segoe UI", nullptr, w,
-                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sz, L"uk-UA",
-                    out.GetAddressOf()))) {
-                out->SetTextAlignment(align);
-                out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                out->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
-                if (!wrap) {
-                    Microsoft::WRL::ComPtr<IDWriteInlineObject> ell;
-                    if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(out.Get(), ell.GetAddressOf()))) {
-                        const DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-                        out->SetTrimming(&trim, ell.Get());
-                    }
-                }
-            }
-        };
-        mk(DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0f, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_title_);
-        mk(DWRITE_FONT_WEIGHT_NORMAL, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_sub_);
-        mk(DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5f, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_section_);
-        mk(DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_label_);
-        mk(DWRITE_FONT_WEIGHT_NORMAL, 10.5f, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_hint_);
-        mk(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER, fmt_btn_);
-    }
-    if (d2d_ && hwnd_ && !target_) {
-        RECT rc{};
-        GetClientRect(hwnd_, &rc);
-        const UINT w = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
-        const UINT h = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
-        const auto props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            static_cast<float>(dpi_), static_cast<float>(dpi_));
-        const auto hwnd_props = D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h));
-        (void)d2d_->CreateHwndRenderTarget(props, hwnd_props, target_.GetAddressOf());
-        if (target_) {
-            target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        }
-    }
-}
-
-void BossKeySettingsForm::request_redraw() noexcept {
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-ID2D1SolidColorBrush* BossKeySettingsForm::get_brush(std::uint32_t rgb, float alpha) noexcept {
-    if (!target_) return nullptr;
-    const std::uint32_t key =
-        (static_cast<std::uint32_t>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f + 0.5f) << 24) |
-        (rgb & 0xFFFFFFu);
-    if (const auto it = brushes_.find(key); it != brushes_.end()) {
-        return it->second.Get();
-    }
-    if (brushes_.size() > 256) {
-        brushes_.clear();
-    }
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> b;
-    if (FAILED(target_->CreateSolidColorBrush(bosskey::win::theme::d2d_rgba(rgb, alpha), b.GetAddressOf()))) {
-        return nullptr;
-    }
-    auto* raw = b.Get();
-    brushes_.emplace(key, std::move(b));
-    return raw;
-}
-
-void BossKeySettingsForm::paint() {
-    ensure_d2d();
-    if (!target_) return;
-
-    namespace theme = bosskey::win::theme;
-    zones_.clear();
-
-    auto draw_card = [&](float x, float y, float w, float h, float r,
-                         std::uint32_t fill, std::uint32_t border, float stroke_w = 1.0f) {
-        const D2D1_ROUNDED_RECT rr{D2D1::RectF(x, y, x + w, y + h), r, r};
-        if (auto* fb = get_brush(fill)) target_->FillRoundedRectangle(rr, fb);
-        if (stroke_w > 0.0f) {
-            if (auto* sb = get_brush(border)) target_->DrawRoundedRectangle(rr, sb, stroke_w);
-        }
-    };
-    auto draw_text = [&](std::wstring_view s, IDWriteTextFormat* fmt, float x, float y,
-                         float w, float h, std::uint32_t rgb) {
-        if (!fmt || s.empty()) return;
-        if (auto* tb = get_brush(rgb)) {
-            target_->DrawTextW(s.data(), static_cast<UINT32>(s.size()), fmt,
-                               D2D1::RectF(x, y, x + w, y + h), tb);
-        }
-    };
-    auto draw_btn = [&](int id, float x, float y, float w, float h, std::wstring_view label,
-                        std::uint32_t fill, std::uint32_t border, std::uint32_t text_rgb) {
-        const bool hov = (hovered_id_ == id);
-        const bool prs = (pressed_id_ == id);
-        const std::uint32_t f = prs ? theme::kBgCardActive : (hov ? theme::kBgCardHover : fill);
-        const std::uint32_t b = hov ? theme::kBorderStrong : border;
-        draw_card(x, y, w, h, 7.0f, f, b, 1.0f);
-        draw_text(label, fmt_btn_.Get(), x + 4.0f, y, w - 8.0f, h, text_rgb);
-        zones_.push_back(boss_form_detail::HitZone{id, D2D1::RectF(x, y, x + w, y + h), true});
-    };
-
-    target_->BeginDraw();
-    target_->Clear(theme::d2d_rgba(theme::kBgWindow));
-
-    const float m = 22.0f;
-    const float cw = dip_w_ - m * 2.0f;
-
-    // Header
-    draw_card(0.0f, 0.0f, dip_w_, 58.0f, 0.0f, theme::kBgSurface, theme::kBorderSubtle, 1.0f);
-    draw_text(page_ == Page::settings ? L"Панічна кнопка (Boss Key)" : L"Вибір вікон для маскування",
-              fmt_title_.Get(), m, 10.0f, cw - 40.0f, 22.0f, theme::kTextPrimary);
-    draw_text(page_ == Page::settings
-                  ? L"Миттєве приховування гри, звуку й мікрофонів · [Pause / Ctrl+Alt]"
-                  : L"Відмітьте програми, які розгортатимуться при натисканні панічної кнопки",
-              fmt_sub_.Get(), m, 33.0f, cw - 40.0f, 16.0f, theme::kTextMuted);
-    draw_btn(kIdClose, dip_w_ - 44.0f, 15.0f, 28.0f, 28.0f, L"✕",
-             theme::kBgCard, theme::kBorderSubtle, theme::kTextSecondary);
-
-    if (page_ == Page::settings) {
-        draw_text(L"РЕЖИМ МАСКУВАННЯ", fmt_section_.Get(), m, 70.0f, cw, 16.0f, theme::kAccentGold);
-        struct ModeOpt {
-            int id;
-            bosskey::boss_key::CoverMode mode;
-            const wchar_t* title;
-            const wchar_t* desc;
-        };
-        const ModeOpt opts[] = {
-            {kIdModeHybrid, bosskey::boss_key::CoverMode::hybrid, L"Гібридний", L"Програма → картинка над таскбаром"},
-            {kIdModeApp, bosskey::boss_key::CoverMode::app_only, L"Тільки програма", L"Розгортання робочого вікна"},
-            {kIdModeImage, bosskey::boss_key::CoverMode::image_only, L"Тільки картинка", L"Темна заглушка над таскбаром"},
-            {kIdModeOff, bosskey::boss_key::CoverMode::disabled, L"Вимкнено", L"Тільки приховати гру й звук"},
-        };
-        const float card_w = (cw - 10.0f) * 0.5f;
-        for (int i = 0; i < 4; ++i) {
-            const float col = static_cast<float>(i % 2);
-            const float row = static_cast<float>(i / 2);
-            const float rx = m + col * (card_w + 10.0f);
-            const float ry = 90.0f + row * 50.0f;
-            const bool sel = (draft_.cover_mode == opts[i].mode);
-            const bool hov = (hovered_id_ == opts[i].id);
-            draw_card(rx, ry, card_w, 44.0f, 8.0f,
-                      sel ? theme::kAccentGoldSoft : (hov ? theme::kBgCardHover : theme::kBgCard),
-                      sel ? theme::kAccentGold : (hov ? theme::kBorderStrong : theme::kBorderDefault),
-                      sel ? 1.3f : 1.0f);
-            const D2D1_ELLIPSE outer{D2D1::Point2F(rx + 18.0f, ry + 22.0f), 6.0f, 6.0f};
-            if (auto* sb = get_brush(sel ? theme::kAccentGold : theme::kBorderStrong)) {
-                target_->DrawEllipse(outer, sb, 1.3f);
-            }
-            if (sel) {
-                if (auto* fb = get_brush(theme::kAccentGold)) {
-                    target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rx + 18.0f, ry + 22.0f), 3.0f, 3.0f), fb);
-                }
-            }
-            draw_text(opts[i].title, fmt_label_.Get(), rx + 32.0f, ry + 6.0f, card_w - 40.0f, 16.0f,
-                      sel ? theme::kTextPrimary : theme::kTextSecondary);
-            draw_text(opts[i].desc, fmt_hint_.Get(), rx + 32.0f, ry + 23.0f, card_w - 40.0f, 15.0f,
-                      theme::kTextMuted);
-            zones_.push_back(boss_form_detail::HitZone{opts[i].id, D2D1::RectF(rx, ry, rx + card_w, ry + 44.0f), true});
-        }
-
-        // Cover Apps
-        draw_text(L"ПРІОРИТЕТНІ РОБОЧІ ДОДАТКИ", fmt_section_.Get(), m, 198.0f, cw, 16.0f, theme::kAccentGold);
-        draw_card(m, 218.0f, cw - 122.0f, 30.0f, 6.0f, theme::kBgInput, theme::kBorderDefault, 1.0f);
-        draw_btn(kIdPickApps, m + cw - 114.0f, 218.0f, 114.0f, 30.0f, L"Обрати вікна…",
-                 theme::kAccentBlueSoft, theme::kAccentBlue, theme::kTextPrimary);
-
-        // Cover Image
-        draw_text(L"ЗОБРАЖЕННЯ МАСКУВАННЯ (FALLBACK)", fmt_section_.Get(), m, 260.0f, cw, 16.0f, theme::kAccentGold);
-        const std::wstring img_w = get_edit_text(edit_image_);
-        const std::string img_filename = bosskey::boss_key::path_to_utf8(
-            std::filesystem::path(img_w).filename());
-        const bool uses_rotation = img_w.empty() ||
-                                   bosskey::boss_key::is_rotation_cover_filename(img_filename);
-        draw_text(uses_rotation
-                      ? L"Активна ротація: 12 темних робочих екранів змінюються кожні 5 хвилин"
-                      : L"Власне фонове зображення (для 2-го монітора підтримується суфікс _2)",
-                  fmt_hint_.Get(), m, 278.0f, cw, 16.0f,
-                  uses_rotation ? theme::kAccentMint : theme::kTextMuted);
-        draw_card(m, 299.0f, cw - 188.0f, 30.0f, 6.0f, theme::kBgInput, theme::kBorderDefault, 1.0f);
-        draw_btn(kIdBrowseImg, m + cw - 180.0f, 299.0f, 84.0f, 30.0f, L"Огляд…",
-                 theme::kBgCard, theme::kBorderDefault, theme::kTextPrimary);
-        draw_btn(kIdResetImg, m + cw - 90.0f, 299.0f, 90.0f, 30.0f, L"Стандартне",
-                 theme::kBgCard, theme::kBorderDefault, theme::kTextSecondary);
-
-        // Checkboxes
-        draw_text(L"ПОВЕДІНКА ПРИ АКТИВАЦІЇ", fmt_section_.Get(), m, 344.0f, cw, 16.0f, theme::kAccentGold);
-        struct CheckOpt {
-            int id;
-            bool checked;
-            const wchar_t* label;
-        };
-        const CheckOpt chks[] = {
-            {kIdChkMuteAudio, draft_.mute_audio, L"Глушити весь системний звук та всі мікрофони"},
-            {kIdChkPauseMedia, draft_.pause_media, L"Ставити активне медіа на паузу (Edge, Chrome, Spotify…)"},
-            {kIdChkIndicator, draft_.show_indicator, L"Показувати стелс-індикатор 3×3 px у правому нижньому кутку"},
-        };
-        for (int i = 0; i < 3; ++i) {
-            const float cy = 366.0f + static_cast<float>(i) * 32.0f;
-            const bool hov = (hovered_id_ == chks[i].id);
-            draw_card(m, cy, cw, 28.0f, 6.0f,
-                      hov ? theme::kBgCardHover : theme::kBgSurface,
-                      hov ? theme::kBorderDefault : theme::kBorderSubtle, 1.0f);
-            draw_card(m + 10.0f, cy + 7.0f, 14.0f, 14.0f, 3.0f,
-                      chks[i].checked ? theme::kAccentGoldSoft : theme::kBgInput,
-                      chks[i].checked ? theme::kAccentGold : theme::kBorderStrong, 1.0f);
-            if (chks[i].checked) {
-                if (auto* pb = get_brush(theme::kAccentGold)) {
-                    target_->DrawLine(D2D1::Point2F(m + 13.0f, cy + 14.0f), D2D1::Point2F(m + 16.0f, cy + 17.0f), pb, 1.6f);
-                    target_->DrawLine(D2D1::Point2F(m + 16.0f, cy + 17.0f), D2D1::Point2F(m + 21.0f, cy + 11.0f), pb, 1.6f);
-                }
-            }
-            draw_text(chks[i].label, fmt_label_.Get(), m + 32.0f, cy, cw - 40.0f, 28.0f, theme::kTextPrimary);
-            zones_.push_back(boss_form_detail::HitZone{chks[i].id, D2D1::RectF(m, cy, m + cw, cy + 28.0f), true});
-        }
-
-        // Footer buttons
-        const float btn_y = dip_h_ - 90.0f;
-        const float half_w = (cw - 10.0f) * 0.5f;
-        draw_btn(kIdSave, m, btn_y, half_w, 34.0f, L"Зберегти [Enter]",
-                 theme::kAccentGoldSoft, theme::kAccentGold, theme::kTextPrimary);
-        draw_btn(kIdCancel, m + half_w + 10.0f, btn_y, half_w, 34.0f, L"Скасувати [Esc]",
-                 theme::kBgCard, theme::kBorderDefault, theme::kTextSecondary);
-        draw_btn(kIdForceRestore, m, btn_y + 42.0f, cw, 30.0f, L"Примусово витягти сховані вікна",
-                 theme::kAccentBlueSoft, theme::kAccentBlue, theme::kTextPrimary);
-    } else {
-        // Picker Page
-        draw_card(m, 72.0f, cw - 36.0f, 30.0f, 6.0f, theme::kBgInput, theme::kBorderDefault, 1.0f);
-        draw_btn(kIdPickerClearSearch, m + cw - 30.0f, 72.0f, 30.0f, 30.0f, L"✕",
-                 theme::kBgCard, theme::kBorderDefault, theme::kTextSecondary);
-
-        const float fw = (cw - 18.0f) * 0.25f;
-        auto filter_btn = [&](int id, float x, std::wstring_view lbl, bool active) {
-            draw_btn(id, x, 110.0f, fw, 28.0f, lbl,
-                     active ? theme::kAccentGoldSoft : theme::kBgCard,
-                     active ? theme::kAccentGold : theme::kBorderDefault,
-                     active ? theme::kTextPrimary : theme::kTextSecondary);
-        };
-        filter_btn(kIdPickerFilterAll, m, L"Всі", picker_filter_ == PickerFilter::all);
-        filter_btn(kIdPickerFilterRunning, m + fw + 6.0f, L"Запущені", picker_filter_ == PickerFilter::running);
-        filter_btn(kIdPickerFilterPresets, m + (fw + 6.0f) * 2.0f, L"Пресети", picker_filter_ == PickerFilter::presets);
-        draw_btn(kIdPickerRefresh, m + (fw + 6.0f) * 3.0f, 110.0f, fw, 28.0f, L"Оновити",
-                 theme::kAccentBlueSoft, theme::kAccentBlue, theme::kTextPrimary);
-
-        const float list_y = 148.0f;
-        const float list_h = static_cast<float>(kPickerVisibleRows) * 34.0f + 8.0f;
-        draw_card(m, list_y, cw, list_h, 8.0f, theme::kBgSurface, theme::kBorderDefault, 1.0f);
-
-        for (int r = 0; r < kPickerVisibleRows; ++r) {
-            const int idx_pos = picker_scroll_ + r;
-            if (idx_pos >= static_cast<int>(filtered_indices_.size())) break;
-            const auto& item = all_candidates_[filtered_indices_[static_cast<std::size_t>(idx_pos)]];
-            const float ry = list_y + 4.0f + static_cast<float>(r) * 34.0f;
-            const int row_id = kIdPickerRowBase + r;
-            const bool hov = (hovered_id_ == row_id);
-            if (hov || item.checked) {
-                draw_card(m + 4.0f, ry + 1.0f, cw - 8.0f, 32.0f, 6.0f,
-                          item.checked ? theme::kAccentGoldSoft : theme::kBgCardHover,
-                          item.checked ? theme::kAccentGold : theme::kBorderSubtle,
-                          item.checked ? 0.8f : 0.0f);
-            }
-            draw_card(m + 12.0f, ry + 10.0f, 14.0f, 14.0f, 3.0f,
-                      item.checked ? theme::kAccentGoldSoft : theme::kBgInput,
-                      item.checked ? theme::kAccentGold : theme::kBorderStrong, 1.0f);
-            if (item.checked) {
-                if (auto* pb = get_brush(theme::kAccentGold)) {
-                    target_->DrawLine(D2D1::Point2F(m + 15.0f, ry + 17.0f), D2D1::Point2F(m + 18.0f, ry + 20.0f), pb, 1.6f);
-                    target_->DrawLine(D2D1::Point2F(m + 18.0f, ry + 20.0f), D2D1::Point2F(m + 23.0f, ry + 14.0f), pb, 1.6f);
-                }
-            }
-            const std::wstring badge = (item.kind == boss_form_detail::PickerCandidate::Kind::running) ? L"Працює"
-                : ((item.kind == boss_form_detail::PickerCandidate::Kind::preset) ? L"Пресет" : L"Вручну");
-            const std::uint32_t badge_rgb = (item.kind == boss_form_detail::PickerCandidate::Kind::running)
-                ? theme::kAccentMint
-                : ((item.kind == boss_form_detail::PickerCandidate::Kind::preset) ? theme::kAccentBlue : theme::kAccentAmber);
-            draw_text(badge, fmt_hint_.Get(), m + 34.0f, ry, 58.0f, 34.0f, badge_rgb);
-            draw_text(form_utils::to_wide(item.process), fmt_label_.Get(), m + 96.0f, ry, 136.0f, 34.0f, theme::kTextPrimary);
-            draw_text(form_utils::to_wide(item.title), fmt_hint_.Get(), m + 236.0f, ry, cw - 246.0f, 34.0f, theme::kTextSecondary);
-            zones_.push_back(boss_form_detail::HitZone{row_id, D2D1::RectF(m + 4.0f, ry, m + cw - 4.0f, ry + 34.0f), true});
-        }
-
-        if (filtered_indices_.empty()) {
-            draw_text(L"Нічого не знайдено за поточним фільтром", fmt_label_.Get(),
-                      m + 16.0f, list_y + list_h * 0.5f - 12.0f, cw - 32.0f, 24.0f, theme::kTextMuted);
-        }
-
-        const float btn_y = dip_h_ - 54.0f;
-        const float half_w = (cw - 10.0f) * 0.5f;
-        draw_btn(kIdPickerApply, m, btn_y, half_w, 34.0f, L"Застосувати вибір",
-                 theme::kAccentGoldSoft, theme::kAccentGold, theme::kTextPrimary);
-        draw_btn(kIdPickerBack, m + half_w + 10.0f, btn_y, half_w, 34.0f, L"Назад [Esc]",
-                 theme::kBgCard, theme::kBorderDefault, theme::kTextSecondary);
-    }
-
-    if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
-        brushes_.clear();
-        target_.Reset();
-    }
-}
-
 int BossKeySettingsForm::hit_test_dip(float lx, float ly) const noexcept {
     for (auto it = zones_.rbegin(); it != zones_.rend(); ++it) {
         if (it->enabled && boss_form_detail::rect_contains(it->rect, lx, ly)) {
@@ -899,6 +666,11 @@ int BossKeySettingsForm::hit_test_dip(float lx, float ly) const noexcept {
 LRESULT CALLBACK BossKeySettingsForm::edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* self = reinterpret_cast<BossKeySettingsForm*>(GetPropW(hwnd, L"BossKeySelf"));
     const auto orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, L"BossKeyOrigProc"));
+    if (msg == WM_NCDESTROY) {
+        RemovePropW(hwnd, L"BossKeySelf");
+        RemovePropW(hwnd, L"BossKeyOrigProc");
+        return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    }
     if (msg == WM_KEYDOWN && self) {
         if (wp == VK_ESCAPE) {
             if (self->page_ == Page::picker) {
@@ -977,17 +749,19 @@ LRESULT CALLBACK BossKeySettingsForm::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, L
         const float scale = static_cast<float>(self->dpi_) / 96.0f;
         self->pressed_id_ = self->hit_test_dip(static_cast<float>(GET_X_LPARAM(lp)) / scale,
                                                static_cast<float>(GET_Y_LPARAM(lp)) / scale);
-        SetCapture(hwnd);
+        if (self->pressed_id_ != 0) {
+            SetCapture(hwnd);
+        }
         self->request_redraw();
         return 0;
     }
     case WM_LBUTTONUP: {
+        const int pressed = self->pressed_id_;
+        self->pressed_id_ = 0;
         if (GetCapture() == hwnd) ReleaseCapture();
         const float scale = static_cast<float>(self->dpi_) / 96.0f;
         const int hit = self->hit_test_dip(static_cast<float>(GET_X_LPARAM(lp)) / scale,
                                            static_cast<float>(GET_Y_LPARAM(lp)) / scale);
-        const int pressed = self->pressed_id_;
-        self->pressed_id_ = 0;
         self->request_redraw();
         if (pressed != 0 && hit == pressed) {
             self->handle_click(pressed);
@@ -1054,6 +828,13 @@ LRESULT CALLBACK BossKeySettingsForm::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, L
     case WM_CLOSE:
         self->hide(true);
         return 0;
+    case WM_TIMER:
+        if (wp == kCaptureTimerId) {
+            KillTimer(hwnd, kCaptureTimerId);
+            self->capture_current_screen();
+            return 0;
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         BeginPaint(hwnd, &ps);

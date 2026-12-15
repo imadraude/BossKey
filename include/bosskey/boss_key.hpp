@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -30,11 +31,257 @@ enum class CoverMode : int {
     }
 }
 
+enum class CoverStyle : int {
+    custom_image = 0,
+    live = 1
+};
+
+[[nodiscard]] constexpr CoverStyle parse_cover_style(int raw) noexcept {
+    switch (raw) {
+    case 0: return CoverStyle::custom_image;
+    case 1: return CoverStyle::live;
+    default: return CoverStyle::live;
+    }
+}
+
+enum class LiveSceneKind : int {
+    auto_cycle = 0,
+    tmux_sre = 1,
+    wireshark_dpi = 2,
+    noc_grafana = 3,
+    proxmox_ceph = 4,
+    siem_soc = 5,
+    bgp_topology = 6,
+    postgres_kafka = 7,
+    perf_flamegraph = 8,
+    argocd_gitops = 9,
+    ceph_nvme_san = 10,
+    dns_anycast = 11,
+    terraform_ansible = 12,
+    otel_tracing = 13,
+    vault_pki_hsm = 14,
+    ebpf_xdp_ddos = 15,
+    bmc_ipmi_rack = 16,
+    winbox = 17,
+    unifi = 18,
+    fiber = 19,
+    prtg = 20,
+    packet = 21,
+    spectrum = 22,
+    sip = 23,
+    matrix = 24,
+    ad = 25,
+    server = 26,
+    hyperv = 27,
+    veeam = 28,
+    vsphere = 29,
+    events = 30,
+    policy = 31,
+    rdp = 32,
+    vscode = 33,
+    idea = 34,
+    sql = 35,
+    dbeaver = 36,
+    merge = 37,
+    gitlab = 38,
+    postman = 39,
+    notebook = 40,
+    jobs = 41,
+    snapshots = 42,
+    queues = 43,
+    imports = 44,
+    latency = 45,
+    floor = 46,
+    equipment = 47,
+    inventory = 48,
+    vlans = 49,
+    leases = 50,
+    etl = 51,
+    ups = 52,
+    bms = 53,
+    iops = 54,
+    uptime = 55,
+    room = 56,
+    excel = 57,
+    powerbi = 58,
+    jira = 59,
+    wiki = 60,
+    drawio = 61,
+    zabbix = 62,
+    gantt = 63,
+    assets = 64
+};
+
+inline constexpr int kLiveSceneCount = static_cast<int>(LiveSceneKind::assets);
+
+[[nodiscard]] constexpr LiveSceneKind parse_live_scene(int raw) noexcept {
+    if (raw >= 0 && raw <= kLiveSceneCount) {
+        return static_cast<LiveSceneKind>(raw);
+    }
+    return LiveSceneKind::auto_cycle;
+}
+
+[[nodiscard]] constexpr LiveSceneKind companion_live_scene(LiveSceneKind primary,
+                                                           std::size_t monitor_index) noexcept {
+    if (monitor_index == 0) {
+        return primary == LiveSceneKind::auto_cycle ? LiveSceneKind::tmux_sre : primary;
+    }
+    const LiveSceneKind base = (primary == LiveSceneKind::auto_cycle) ? LiveSceneKind::tmux_sre : primary;
+    // Domain-matched NOC/SRE dual-monitor pairings for the original systems.
+    LiveSceneKind second = LiveSceneKind::noc_grafana;
+    switch (base) {
+    case LiveSceneKind::tmux_sre:          second = LiveSceneKind::noc_grafana; break;
+    case LiveSceneKind::wireshark_dpi:     second = LiveSceneKind::bgp_topology; break;
+    case LiveSceneKind::noc_grafana:       second = LiveSceneKind::otel_tracing; break;
+    case LiveSceneKind::proxmox_ceph:      second = LiveSceneKind::ceph_nvme_san; break;
+    case LiveSceneKind::siem_soc:          second = LiveSceneKind::ebpf_xdp_ddos; break;
+    case LiveSceneKind::bgp_topology:      second = LiveSceneKind::dns_anycast; break;
+    case LiveSceneKind::postgres_kafka:    second = LiveSceneKind::perf_flamegraph; break;
+    case LiveSceneKind::perf_flamegraph:   second = LiveSceneKind::tmux_sre; break;
+    case LiveSceneKind::argocd_gitops:     second = LiveSceneKind::terraform_ansible; break;
+    case LiveSceneKind::ceph_nvme_san:     second = LiveSceneKind::bmc_ipmi_rack; break;
+    case LiveSceneKind::dns_anycast:       second = LiveSceneKind::wireshark_dpi; break;
+    case LiveSceneKind::terraform_ansible: second = LiveSceneKind::argocd_gitops; break;
+    case LiveSceneKind::otel_tracing:      second = LiveSceneKind::postgres_kafka; break;
+    case LiveSceneKind::vault_pki_hsm:     second = LiveSceneKind::siem_soc; break;
+    case LiveSceneKind::ebpf_xdp_ddos:     second = LiveSceneKind::wireshark_dpi; break;
+    case LiveSceneKind::bmc_ipmi_rack:     second = LiveSceneKind::proxmox_ceph; break;
+    default: {
+        // Pair adjacent workspaces within each domain.
+        second = static_cast<LiveSceneKind>(((static_cast<int>(base) - 1) ^ 1) + 1);
+        break;
+    }
+    case LiveSceneKind::auto_cycle:        second = LiveSceneKind::noc_grafana; break;
+    }
+    if (monitor_index == 1) return second;
+
+    // For 3+ monitors, walk deterministic distinct scenes avoiding primary and second.
+    const int base_idx = static_cast<int>(base) - 1;
+    const int sec_idx = static_cast<int>(second) - 1;
+    const int offset = static_cast<int>(monitor_index);
+    for (int tries = 0; tries < kLiveSceneCount; ++tries) {
+        const int cand = (base_idx + offset + tries) % kLiveSceneCount;
+        if (cand != base_idx && cand != sec_idx) {
+            return static_cast<LiveSceneKind>(cand + 1);
+        }
+    }
+    return second;
+}
+
+class LiveSceneQueue {
+public:
+    static constexpr int layout_count = 6;
+    LiveSceneQueue() {
+        for (auto& deck : layouts_) {
+            deck = {0,1,2,3,4,5};
+            std::shuffle(deck.begin(), deck.end(), rng_);
+        }
+        for (int i = 1; i <= kLiveSceneCount; ++i) {
+            order_.push_back(static_cast<LiveSceneKind>(i));
+        }
+        position_ = order_.size();
+    }
+
+    // Persist the shuffled layout decks too, so restarting cannot reset a partial cycle.
+    static constexpr std::size_t decks_offset = 2 * kLiveSceneCount + 2;
+    using Snapshot = std::array<unsigned char, decks_offset + layout_count * kLiveSceneCount>;
+    [[nodiscard]] Snapshot snapshot() const noexcept {
+        Snapshot state{};
+        state[0] = 2;
+        state[1] = static_cast<unsigned char>(position_);
+        for (std::size_t i = 0; i < order_.size(); ++i) {
+            state[2 + i] = static_cast<unsigned char>(order_[i]);
+            state[2 + kLiveSceneCount + i] = visits_[i];
+            std::copy_n(layouts_[i].data(), layout_count, state.data() + decks_offset + i * layout_count);
+        }
+        return state;
+    }
+
+    bool restore(const Snapshot& state) noexcept {
+        if (state[0] != 2 || state[1] > kLiveSceneCount) return false;
+        std::array<bool, kLiveSceneCount + 1> seen{};
+        for (std::size_t i = 0; i < order_.size(); ++i) {
+            const auto id = state[2 + i];
+            if (!id || id > kLiveSceneCount || seen[id]) return false;
+            seen[id] = true;
+            if (state[2 + kLiveSceneCount + i] >= 240) return false;
+            std::array<bool, layout_count> used{};
+            for (int j = 0; j < layout_count; ++j) {
+                const auto layout = state[decks_offset + i * layout_count + j];
+                if (layout >= layout_count || used[layout]) return false;
+                used[layout] = true;
+            }
+        }
+        position_ = state[1];
+        for (std::size_t i = 0; i < order_.size(); ++i) {
+            order_[i] = static_cast<LiveSceneKind>(state[2 + i]);
+            visits_[i] = state[2 + kLiveSceneCount + i];
+            std::copy_n(state.data() + decks_offset + i * layout_count, layout_count, layouts_[i].data());
+        }
+        return true;
+    }
+
+    [[nodiscard]] int variant(LiveSceneKind scene) const noexcept {
+        const int id = static_cast<int>(scene);
+        return id > 0 && id <= kLiveSceneCount ? visits_[id - 1] : 0;
+    }
+
+    [[nodiscard]] int layout(LiveSceneKind scene) const noexcept {
+        const int id = static_cast<int>(scene);
+        if (id <= 0 || id > kLiveSceneCount) return 0;
+        return layouts_[id - 1][variant(scene) % layout_count];
+    }
+
+    void record(LiveSceneKind scene) {
+        const int id = static_cast<int>(scene);
+        if (id <= 0 || id > kLiveSceneCount) return;
+        auto& visits = visits_[id - 1];
+        visits = static_cast<unsigned char>((visits + 1) % 240);
+        if (visits % layout_count == 0) {
+            auto& deck = layouts_[id - 1];
+            const auto previous = deck.back();
+            std::shuffle(deck.begin(), deck.end(), rng_);
+            if (deck.front() == previous) std::swap(deck[0], deck[1]);
+        }
+    }
+
+    [[nodiscard]] LiveSceneKind peek() {
+        if (order_.empty()) return LiveSceneKind::tmux_sre;
+        if (position_ >= order_.size()) {
+            const LiveSceneKind previous = order_.back();
+            std::shuffle(order_.begin(), order_.end(), rng_);
+            // Space out similar tasks without dropping any entry from the deck.
+            auto group = [](LiveSceneKind s) {
+                const int id = static_cast<int>(s);
+                return id <= 16 ? 0 : 1 + (id - 17) / 8;
+            };
+            auto last = previous;
+            for (auto it = order_.begin(); it != order_.end(); ++it) {
+                const auto next = std::find_if(it, order_.end(), [&](auto s) { return group(s) != group(last); });
+                if (next != order_.end()) std::iter_swap(it, next);
+                last = *it;
+            }
+            position_ = 0;
+        }
+        return order_[position_];
+    }
+
+    [[nodiscard]] LiveSceneKind next() {
+        const auto scene = peek();
+        ++position_;
+        return scene;
+    }
+
+private:
+    std::mt19937 rng_{std::random_device{}()};
+    std::array<std::array<unsigned char, layout_count>, kLiveSceneCount> layouts_{};
+    std::array<unsigned char, kLiveSceneCount> visits_{};
+    std::vector<LiveSceneKind> order_;
+    std::size_t position_ = 0;
+};
+
 inline constexpr std::string_view kDefaultCoverApps =
     "ahk_exe Code.exe, ahk_exe devenv.exe, ahk_exe EXCEL.EXE, ahk_exe WINWORD.EXE, ahk_exe notepad.exe";
-
-inline constexpr int kRotationCount = 12;
-inline constexpr int kMinutesPerCover = 5;
 
 struct WindowPreset {
     std::string_view process;
@@ -189,22 +436,6 @@ struct WindowPreset {
     return !window_title.empty() && icontains_ascii(window_title, trimmed);
 }
 
-[[nodiscard]] constexpr int rotation_slot(int minute, int monitor_index = 0) noexcept {
-    const int clamped_minute = (minute < 0) ? 0 : ((minute > 59) ? 59 : minute);
-    const int base_slot = clamped_minute / kMinutesPerCover; // 0..11
-    const int offset = (monitor_index < 0) ? 0 : monitor_index;
-    return ((base_slot + offset) % kRotationCount) + 1;
-}
-
-[[nodiscard]] inline std::string format_rotation_filename(int slot) {
-    const int clamped = ((slot - 1) % kRotationCount + kRotationCount) % kRotationCount + 1;
-    std::string name = "cover_";
-    if (clamped < 10) name.push_back('0');
-    name += std::to_string(clamped);
-    name += ".png";
-    return name;
-}
-
 [[nodiscard]] inline std::string path_to_utf8(const std::filesystem::path& p) {
     const std::u8string u8 = p.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -216,81 +447,156 @@ struct WindowPreset {
     return std::filesystem::path(u8);
 }
 
-[[nodiscard]] inline bool is_rotation_cover_filename(std::string_view filename) noexcept {
-    return iequals_ascii(filename, "boss_cover.png") ||
-           iequals_ascii(filename, "cover_01.png");
+[[nodiscard]] inline std::filesystem::path monitor_cover_image(
+    const std::filesystem::path& base_image, std::size_t monitor_index)
+{
+    if (monitor_index > 0 && base_image.has_stem() && base_image.has_extension()) {
+        auto filename = base_image.stem();
+        filename += path_from_utf8("_" + std::to_string(monitor_index + 1));
+        filename += base_image.extension();
+        auto candidate = base_image.parent_path() / filename;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+    }
+    return base_image;
 }
 
-[[nodiscard]] inline std::vector<std::filesystem::path> build_cover_candidates(
-    const std::filesystem::path& base_image,
-    int monitor_index,
-    int minute)
-{
-    std::vector<std::filesystem::path> candidates;
-    if (base_image.empty()) return candidates;
 
-    auto push_unique = [&](std::filesystem::path candidate) {
-        if (!candidate.empty() &&
-            std::find(candidates.begin(), candidates.end(), candidate) == candidates.end()) {
-            candidates.push_back(std::move(candidate));
+[[nodiscard]] inline bool is_protected_freeze_process(std::string_view process_name) noexcept {
+    const std::string_view trimmed = trim_ascii(process_name);
+    if (trimmed.empty()) return true;
+
+    static constexpr std::array<std::string_view, 36> kProtectedProcesses{{
+        "explorer.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "winlogon.exe",
+        "wininit.exe",
+        "lsass.exe",
+        "services.exe",
+        "smss.exe",
+        "svchost.exe",
+        "sihost.exe",
+        "taskmgr.exe",
+        "shellexperiencehost.exe",
+        "shellhost.exe",
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+        "textinputhost.exe",
+        "lockapp.exe",
+        "logonui.exe",
+        "applicationframehost.exe",
+        "runtimebroker.exe",
+        "ctfmon.exe",
+        "conhost.exe",
+        "audiodg.exe",
+        "fontdrvhost.exe",
+        "widgets.exe",
+        "widgetservice.exe",
+        "crossdeviceresume.exe",
+        "nvidia overlay.exe",
+        "nvsphelper64.exe",
+        "nvcontainer.exe",
+        "rtss.exe",
+        "rtsshooksloader64.exe",
+        "system",
+        "registry",
+        "bosskey.exe",
+    }};
+
+    for (const std::string_view blocked : kProtectedProcesses) {
+        if (iequals_ascii(trimmed, blocked)) {
+            return true;
         }
-    };
+    }
+    return false;
+}
 
-    const std::string filename = path_to_utf8(base_image.filename());
-    const std::filesystem::path dir = base_image.parent_path();
-
-    if (is_rotation_cover_filename(filename)) {
-        const int slot = rotation_slot(minute, monitor_index);
-        const std::filesystem::path rot_name = path_from_utf8(format_rotation_filename(slot));
-        // Check both "<dir>/boss_covers/cover_XX.png" (legacy layout) and "<dir>/cover_XX.png" (native resources layout).
-        push_unique(dir / "boss_covers" / rot_name);
-        push_unique(dir / rot_name);
+[[nodiscard]] inline bool can_freeze_process(std::string_view process_name,
+                                             std::string_view cover_apps_raw) {
+    const std::string_view trimmed = trim_ascii(process_name);
+    if (is_protected_freeze_process(trimmed)) {
+        return false;
     }
 
-    if (monitor_index > 0) {
-        const std::filesystem::path stem = base_image.stem();
-        const std::filesystem::path ext = base_image.extension();
-        if (!stem.empty() && !ext.empty()) {
-            std::filesystem::path suffixed = stem;
-            suffixed += path_from_utf8("_" + std::to_string(monitor_index + 1));
-            suffixed += ext;
-            push_unique(dir / suffixed);
+    const std::string_view effective_cover_apps =
+        trim_ascii(cover_apps_raw).empty() ? kDefaultCoverApps : cover_apps_raw;
+    for (const auto& selector : parse_cover_apps(effective_cover_apps)) {
+        if (const std::string proc = extract_process_name(selector);
+            !proc.empty() && iequals_ascii(proc, trimmed)) {
+            return false;
         }
     }
+    return true;
+}
 
-    push_unique(base_image);
-    return candidates;
+enum class GamePauseMode : int {
+    disabled = 0,
+    send_escape = 1,
+    freeze_process = 2
+};
+
+[[nodiscard]] constexpr GamePauseMode parse_game_pause_mode(int raw) noexcept {
+    switch (raw) {
+    case 0: return GamePauseMode::disabled;
+    case 1: return GamePauseMode::send_escape;
+    case 2: return GamePauseMode::freeze_process;
+    default: return GamePauseMode::disabled;
+    }
 }
 
 struct BossKeyConfig {
     CoverMode cover_mode = CoverMode::hybrid;
+    CoverStyle cover_style = CoverStyle::live;
+    LiveSceneKind live_scene = LiveSceneKind::auto_cycle;
     std::string cover_app{kDefaultCoverApps};
     std::string cover_image_path;
     bool pause_media = true;
     bool mute_audio = true;
     bool show_indicator = true;
+    GamePauseMode game_pause_mode = GamePauseMode::disabled;
+
+    [[nodiscard]] bool freeze_process() const noexcept {
+        return game_pause_mode == GamePauseMode::freeze_process;
+    }
 
     void load_from_ini(const IniDocument& ini) {
         cover_mode = parse_cover_mode(ini.get_int("BossKey", "CoverMode", static_cast<int>(CoverMode::hybrid)));
+        live_scene = parse_live_scene(ini.get_int("BossKey", "LiveScene", static_cast<int>(LiveSceneKind::auto_cycle)));
 
         const std::string apps = ini.get_string("BossKey", "CoverApp", "");
         cover_app = apps.empty() ? std::string(kDefaultCoverApps) : apps;
 
         cover_image_path = ini.get_string("BossKey", "CoverImagePath", "");
+        cover_style = trim_ascii(cover_image_path).empty()
+            ? CoverStyle::live
+            : parse_cover_style(ini.get_int("BossKey", "CoverStyle", static_cast<int>(CoverStyle::custom_image)));
         pause_media = ini.get_bool("BossKey", "PauseMedia", true);
         mute_audio = ini.get_bool("BossKey", "MuteAudio", true);
         show_indicator = ini.get_bool("BossKey", "ShowIndicator", true);
+        if (ini.has_key("BossKey", "GamePauseMode")) {
+            game_pause_mode = parse_game_pause_mode(ini.get_int("BossKey", "GamePauseMode", 0));
+        } else {
+            game_pause_mode = ini.get_bool("BossKey", "FreezeProcess", false)
+                ? GamePauseMode::freeze_process
+                : GamePauseMode::disabled;
+        }
     }
 
     [[nodiscard]] std::vector<IniEntryUpdate> to_ini_updates() const {
         const std::string apps_val = trim_ascii(cover_app).empty() ? std::string(kDefaultCoverApps) : cover_app;
         return {
             {"BossKey", "CoverMode", std::to_string(static_cast<int>(cover_mode))},
+            {"BossKey", "CoverStyle", std::to_string(static_cast<int>(cover_style))},
+            {"BossKey", "LiveScene", std::to_string(static_cast<int>(live_scene))},
             {"BossKey", "CoverApp", apps_val},
             {"BossKey", "CoverImagePath", cover_image_path},
             {"BossKey", "PauseMedia", pause_media ? "1" : "0"},
             {"BossKey", "MuteAudio", mute_audio ? "1" : "0"},
             {"BossKey", "ShowIndicator", show_indicator ? "1" : "0"},
+            {"BossKey", "GamePauseMode", std::to_string(static_cast<int>(game_pause_mode))},
+            {"BossKey", "FreezeProcess", freeze_process() ? "1" : "0"},
         };
     }
 };
@@ -313,8 +619,11 @@ public:
         return true;
     }
 
-    void end_toggle(bool new_active_state) noexcept {
+    void end_toggle(bool new_active_state, std::uint64_t completed_ms = 0) noexcept {
         active_ = new_active_state;
+        if (completed_ms != 0 && completed_ms > last_toggle_ms_) {
+            last_toggle_ms_ = completed_ms;
+        }
         transitioning_ = false;
     }
 

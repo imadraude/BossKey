@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -8,11 +9,36 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace bosskey {
 
 namespace ini_detail {
+
+[[nodiscard]] inline std::string sanitize_ini_single_line(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if (ch == '\r' || ch == '\n') continue;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+[[nodiscard]] inline bool rename_with_retry(const std::filesystem::path& from,
+                                            const std::filesystem::path& to) noexcept {
+    std::error_code ec;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        ec.clear();
+        std::filesystem::rename(from, to, ec);
+        if (!ec) return true;
+        if (attempt + 1 < 5) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    return false;
+}
 
 [[nodiscard]] inline std::string_view trim_sv(std::string_view s) noexcept {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
@@ -123,10 +149,15 @@ struct IniEntryUpdate {
     }
 
     auto apply_one = [&](const IniEntryUpdate& upd) {
-        const std::string new_kv = upd.key + "=" + upd.value;
+        const std::string clean_section = ini_detail::sanitize_ini_single_line(upd.section);
+        const std::string clean_key = ini_detail::sanitize_ini_single_line(upd.key);
+        const std::string clean_value = ini_detail::sanitize_ini_single_line(upd.value);
+        if (clean_section.empty() || clean_key.empty()) return;
+
+        const std::string new_kv = clean_key + "=" + clean_value;
         std::optional<std::size_t> sec_start;
         std::optional<std::size_t> sec_end;
-        std::optional<std::size_t> key_idx;
+        std::vector<std::size_t> key_indices;
         bool in_target = false;
 
         for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -139,7 +170,7 @@ struct IniEntryUpdate {
                     sec_end = i;
                 }
                 const auto sec_name = ini_detail::trim_sv(tr.substr(1, tr.size() - 2));
-                in_target = (sec_name == upd.section);
+                in_target = (sec_name == clean_section);
                 if (in_target && !sec_start) {
                     sec_start = i;
                 }
@@ -147,15 +178,17 @@ struct IniEntryUpdate {
             }
             if (in_target) {
                 const std::size_t eq = tr.find('=');
-                if (eq != std::string_view::npos && ini_detail::trim_sv(tr.substr(0, eq)) == upd.key) {
-                    key_idx = i;
-                    break;
+                if (eq != std::string_view::npos && ini_detail::trim_sv(tr.substr(0, eq)) == clean_key) {
+                    key_indices.push_back(i);
                 }
             }
         }
 
-        if (key_idx) {
-            lines[*key_idx] = new_kv;
+        if (!key_indices.empty()) {
+            lines[key_indices.front()] = new_kv;
+            for (std::size_t k = key_indices.size(); k > 1; --k) {
+                lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(key_indices[k - 1]));
+            }
         } else if (sec_start) {
             std::size_t insert_at = sec_end.value_or(lines.size());
             while (insert_at > *sec_start + 1 && ini_detail::trim_sv(lines[insert_at - 1]).empty()) {
@@ -166,7 +199,7 @@ struct IniEntryUpdate {
             if (!lines.empty() && !ini_detail::trim_sv(lines.back()).empty()) {
                 lines.emplace_back("");
             }
-            lines.push_back("[" + upd.section + "]");
+            lines.push_back("[" + clean_section + "]");
             lines.push_back(new_kv);
         }
     };
@@ -228,9 +261,7 @@ struct IniEntryUpdate {
             return false;
         }
     }
-    std::error_code rename_ec;
-    std::filesystem::rename(temp_path, path, rename_ec);
-    if (rename_ec) {
+    if (!ini_detail::rename_with_retry(temp_path, path)) {
         std::filesystem::remove(temp_path, ec);
         return false;
     }
@@ -328,13 +359,27 @@ public:
         if (path.has_parent_path()) {
             std::filesystem::create_directories(path.parent_path(), ec);
         }
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
+        std::filesystem::path temp_path = path;
+        temp_path += ".tmp";
+        {
+            std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) {
+                return false;
+            }
+            const std::string data = serialize();
+            out.write(data.data(), static_cast<std::streamsize>(data.size()));
+            out.flush();
+            if (!out.good()) {
+                out.close();
+                std::filesystem::remove(temp_path, ec);
+                return false;
+            }
+        }
+        if (!ini_detail::rename_with_retry(temp_path, path)) {
+            std::filesystem::remove(temp_path, ec);
             return false;
         }
-        const std::string data = serialize();
-        out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        return out.good();
+        return true;
     }
 
     [[nodiscard]] bool has_key(std::string_view section, std::string_view key) const noexcept {
@@ -393,7 +438,10 @@ public:
     }
 
     void set_string(std::string_view section, std::string_view key, std::string_view value) {
-        sections_[std::string(section)][std::string(key)] = std::string(value);
+        const std::string clean_sec = ini_detail::sanitize_ini_single_line(section);
+        const std::string clean_key = ini_detail::sanitize_ini_single_line(key);
+        if (clean_sec.empty() || clean_key.empty()) return;
+        sections_[clean_sec][clean_key] = ini_detail::sanitize_ini_single_line(value);
     }
 
     void set_int(std::string_view section, std::string_view key, int value) {

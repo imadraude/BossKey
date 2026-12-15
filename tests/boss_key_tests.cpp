@@ -5,12 +5,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 
 int main() {
     using namespace bosskey::boss_key;
 
-    // 1. CoverMode parsing
+    // 1. CoverMode / CoverStyle / LiveSceneKind parsing & dual-monitor pairing
     assert(parse_cover_mode(0) == CoverMode::disabled);
     assert(parse_cover_mode(1) == CoverMode::app_only);
     assert(parse_cover_mode(2) == CoverMode::image_only);
@@ -18,33 +19,158 @@ int main() {
     assert(parse_cover_mode(99) == CoverMode::hybrid);
     assert(parse_cover_mode(-1) == CoverMode::hybrid);
 
+    assert(parse_cover_style(0) == CoverStyle::custom_image);
+    assert(parse_cover_style(1) == CoverStyle::live);
+    assert(parse_cover_style(42) == CoverStyle::live);
+
+    assert(parse_live_scene(0) == LiveSceneKind::auto_cycle);
+    assert(parse_live_scene(1) == LiveSceneKind::tmux_sre);
+    assert(parse_live_scene(8) == LiveSceneKind::perf_flamegraph);
+    assert(parse_live_scene(16) == LiveSceneKind::bmc_ipmi_rack);
+    assert(parse_live_scene(99) == LiveSceneKind::auto_cycle);
+    assert(parse_live_scene(-2) == LiveSceneKind::auto_cycle);
+
+    for (int i = 1; i <= kLiveSceneCount; ++i) {
+        const auto primary = static_cast<LiveSceneKind>(i);
+        const auto second = companion_live_scene(primary, 1);
+        const auto third = companion_live_scene(primary, 2);
+        assert(companion_live_scene(primary, 0) == primary);
+        assert(second != primary && second != LiveSceneKind::auto_cycle);
+        assert(third != primary && third != second && third != LiveSceneKind::auto_cycle);
+    }
+
+    {
+        LiveSceneQueue live_q;
+        LiveSceneKind prev = LiveSceneKind::auto_cycle;
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            std::set<int> seen;
+            for (int i = 0; i < kLiveSceneCount; ++i) {
+                const auto s = live_q.next();
+                assert(s != LiveSceneKind::auto_cycle);
+                assert(s != prev);
+                assert(seen.insert(static_cast<int>(s)).second);
+                prev = s;
+            }
+            assert(seen.size() == static_cast<std::size_t>(kLiveSceneCount));
+        }
+    }
+
+    {
+        LiveSceneQueue queue;
+        std::set<LiveSceneKind> shown;
+        for (int i = 0; i < kLiveSceneCount; ++i) {
+            const auto prepared = queue.peek();
+            LiveSceneQueue restarted;
+            assert(restarted.restore(queue.snapshot()));
+            assert(restarted.next() == prepared && shown.insert(prepared).second);
+            restarted.record(prepared);
+            assert(queue.restore(restarted.snapshot()));
+            assert(queue.variant(prepared) == 1);
+        }
+        const auto valid = queue.snapshot();
+        auto bad = valid;
+        bad[2] = bad[3];
+        assert(!queue.restore(bad) && queue.snapshot() == valid);
+        bad = valid;
+        bad[1] = 255;
+        assert(!queue.restore(bad));
+    }
+
+    {
+        LiveSceneQueue rotation, restored;
+        for (int id = 1; id <= kLiveSceneCount; ++id) {
+            const auto scene = static_cast<LiveSceneKind>(id);
+            int last = -1;
+            for (int cycle = 0; cycle < 42; ++cycle) {
+                std::set<int> seen;
+                for (int j = 0; j < LiveSceneQueue::layout_count; ++j) {
+                    const int layout = rotation.layout(scene);
+                    assert(layout >= 0 && layout < 6 && layout != last);
+                    assert(seen.insert(layout).second);
+                    if (j == 2) {
+                        assert(restored.restore(rotation.snapshot()));
+                        assert(restored.layout(scene) == layout);
+                    }
+                    last = layout;
+                    rotation.record(scene);
+                }
+            }
+        }
+        auto bad = rotation.snapshot();
+        bad.back() = 6;
+        assert(!restored.restore(bad));
+    }
     // 2. INI loading & serialization
     {
         bosskey::IniDocument ini;
         ini.parse(
             "[BossKey]\n"
             "CoverMode=2\n"
+            "CoverStyle=0\n"
+            "LiveScene=5\n"
             "CoverApp=ahk_exe Code.exe, EXCEL.EXE\n"
             "CoverImagePath=C:\\work\\cover.png\n"
             "PauseMedia=0\n"
             "MuteAudio=1\n"
-            "ShowIndicator=0\n");
+            "ShowIndicator=0\n"
+            "FreezeProcess=1\n");
 
         BossKeyConfig cfg;
+        assert(!cfg.freeze_process());
+        assert(cfg.game_pause_mode == GamePauseMode::disabled);
+        // Legacy FreezeProcess=1 fallback when GamePauseMode is absent
         cfg.load_from_ini(ini);
         assert(cfg.cover_mode == CoverMode::image_only);
+        assert(cfg.cover_style == CoverStyle::custom_image);
+        assert(cfg.live_scene == LiveSceneKind::siem_soc);
         assert(cfg.cover_app == "ahk_exe Code.exe, EXCEL.EXE");
         assert(cfg.cover_image_path == "C:\\work\\cover.png");
         assert(!cfg.pause_media);
         assert(cfg.mute_audio);
         assert(!cfg.show_indicator);
+        assert(cfg.game_pause_mode == GamePauseMode::freeze_process);
+        assert(cfg.freeze_process());
 
         const auto updates = cfg.to_ini_updates();
-        assert(updates.size() == 6);
+        assert(updates.size() == 10);
         assert(updates[0].section == "BossKey" && updates[0].key == "CoverMode" && updates[0].value == "2");
-        assert(updates[3].key == "PauseMedia" && updates[3].value == "0");
-        assert(updates[4].key == "MuteAudio" && updates[4].value == "1");
-        assert(updates[5].key == "ShowIndicator" && updates[5].value == "0");
+        assert(updates[1].key == "CoverStyle" && updates[1].value == "0");
+        assert(updates[2].key == "LiveScene" && updates[2].value == "5");
+        assert(updates[5].key == "PauseMedia" && updates[5].value == "0");
+        assert(updates[6].key == "MuteAudio" && updates[6].value == "1");
+        assert(updates[7].key == "ShowIndicator" && updates[7].value == "0");
+        assert(updates[8].key == "GamePauseMode" && updates[8].value == "2");
+        assert(updates[9].key == "FreezeProcess" && updates[9].value == "1");
+
+        bosskey::IniDocument ini_esc;
+        ini_esc.parse("[BossKey]\nGamePauseMode=1\nFreezeProcess=1\n");
+        BossKeyConfig cfg_esc;
+        cfg_esc.load_from_ini(ini_esc);
+        assert(cfg_esc.game_pause_mode == GamePauseMode::send_escape);
+        assert(!cfg_esc.freeze_process());
+        assert(parse_game_pause_mode(0) == GamePauseMode::disabled);
+        assert(parse_game_pause_mode(1) == GamePauseMode::send_escape);
+        assert(parse_game_pause_mode(2) == GamePauseMode::freeze_process);
+        assert(parse_game_pause_mode(99) == GamePauseMode::disabled);
+    }
+
+    // 2b. Protected & CoverApp process freeze filtering
+    {
+        assert(is_protected_freeze_process(""));
+        assert(is_protected_freeze_process("explorer.exe"));
+        assert(is_protected_freeze_process("DWM.EXE"));
+        assert(is_protected_freeze_process("BossKey.exe"));
+        assert(is_protected_freeze_process("Taskmgr.exe"));
+        assert(is_protected_freeze_process("NVIDIA Overlay.exe"));
+        assert(is_protected_freeze_process("ShellHost.exe"));
+        assert(!is_protected_freeze_process("eldenring.exe"));
+
+        assert(!can_freeze_process("explorer.exe", "ahk_exe Code.exe"));
+        assert(!can_freeze_process("Code.exe", "ahk_exe Code.exe, EXCEL.EXE"));
+        assert(!can_freeze_process("excel.exe", "ahk_exe Code.exe, EXCEL.EXE"));
+        assert(!can_freeze_process("notepad.exe", "")); // default CoverApp includes notepad.exe
+        assert(can_freeze_process("notepad.exe", "ahk_exe Code.exe"));
+        assert(can_freeze_process("Cyberpunk2077.exe", "ahk_exe Code.exe, EXCEL.EXE"));
     }
 
     // 3. Selector parsing, normalization, and matching
@@ -70,27 +196,22 @@ int main() {
         assert(!selector_matches_window("ahk_exe Code.exe", "notepad.exe", "Notepad", "Code.exe"));
     }
 
-    // 4. 5-minute rotation slots & multi-monitor offsets
+    // An older built-in PNG selection has no image path and now uses interactive scenes.
     {
-        assert(rotation_slot(0, 0) == 1);
-        assert(rotation_slot(4, 0) == 1);
-        assert(rotation_slot(5, 0) == 2);
-        assert(rotation_slot(55, 0) == 12);
-        assert(rotation_slot(59, 0) == 12);
-        // Monitor 2 wraps from 12 -> 1
-        assert(rotation_slot(55, 1) == 1);
-        assert(rotation_slot(0, 1) == 2);
+        bosskey::IniDocument ini;
+        ini.parse("[BossKey]\nCoverStyle=0\nCoverImagePath=\n");
+        BossKeyConfig cfg;
+        cfg.load_from_ini(ini);
+        assert(cfg.cover_style == CoverStyle::live);
 
-        const auto default_cands = build_cover_candidates("C:/app/images/boss_cover.png", 0, 10);
-        assert(default_cands.size() == 3);
-        assert(default_cands[0].filename() == "cover_03.png");
-        assert(default_cands[1].filename() == "cover_03.png");
-        assert(default_cands[2].filename() == "boss_cover.png");
+        // The first release stored custom images without a CoverStyle key.
+        ini.parse("[BossKey]\nCoverImagePath=C:\\work\\cover.png\n");
+        cfg.load_from_ini(ini);
+        assert(cfg.cover_style == CoverStyle::custom_image);
 
-        const auto custom_cands = build_cover_candidates("C:/work/my_bg.png", 1, 10);
-        assert(custom_cands.size() == 2);
-        assert(custom_cands[0].filename() == "my_bg_2.png");
-        assert(custom_cands[1].filename() == "my_bg.png");
+        ini.parse("[BossKey]\nCoverStyle=1\nCoverImagePath=C:\\work\\cover.png\n");
+        cfg.load_from_ini(ini);
+        assert(cfg.cover_style == CoverStyle::live);
     }
 
     // 5. Toggle cooldown & re-entrancy guard
@@ -110,35 +231,25 @@ int main() {
 
         // After 400 ms -> allowed
         assert(guard.try_begin_toggle(1650, false));
-        guard.end_toggle(true);
+        // Slow activation (takes 600 ms): completion timestamp must extend cooldown
+        guard.end_toggle(true, 2250);
         assert(guard.active());
+        assert(!guard.try_begin_toggle(2400, false)); // Within 400 ms of completion (2250)
+        assert(guard.try_begin_toggle(2700, false));  // Past 400 ms of completion
+        guard.end_toggle(false, 2710);
+        assert(!guard.active());
     }
 
     // 6. Presets catalog sanity
     assert(boss_window_presets().size() == 17);
     assert(boss_window_presets()[0].process == "Code.exe");
 
-    // 7. UTF-8 path helpers & Unicode/cover_01 cover candidates
+    // UTF-8 paths and fallback to the primary scene when a companion is missing.
     {
-        const auto u_path = path_from_utf8("C:/Користувач/Зображення/моя_заглушка.png");
-        assert(path_to_utf8(u_path) == "C:/Користувач/Зображення/моя_заглушка.png");
-
-        const auto u_cands = build_cover_candidates(u_path, 1, 10);
-        assert(u_cands.size() == 2);
-        assert(path_to_utf8(u_cands[0].filename()) == "моя_заглушка_2.png");
-        assert(path_to_utf8(u_cands[1].filename()) == "моя_заглушка.png");
-
-        const auto rot_cands = build_cover_candidates(path_from_utf8("C:/app/boss_covers/cover_01.png"), 0, 10);
-        assert(rot_cands.size() == 3);
-        assert(rot_cands[0].filename() == "cover_03.png");
-        assert(rot_cands[1].filename() == "cover_03.png");
-        assert(rot_cands[2].filename() == "cover_01.png");
-
-        // No duplicate paths when slot == 1 and cover_01.png sits in dir directly.
-        const auto no_dup = build_cover_candidates(path_from_utf8("C:/app/boss_covers/cover_01.png"), 0, 0);
-        assert(no_dup.size() == 2);
-        assert(no_dup[0].filename() == "cover_01.png");
-        assert(no_dup[1].filename() == "cover_01.png");
+        const auto image = path_from_utf8("C:/Користувач/Зображення/моя_заглушка.png");
+        assert(path_to_utf8(image) == "C:/Користувач/Зображення/моя_заглушка.png");
+        assert(monitor_cover_image(image, 0) == image);
+        assert(monitor_cover_image(image, 1) == image);
     }
 
     // 8. IniDocument BOM parsing & update_ini_file_preserving
@@ -199,6 +310,40 @@ int main() {
         assert(!reloaded.get_bool("BossKey", "PauseMedia", true));
         assert(reloaded.get_bool("General", "CaptureProtection", false));
         assert(reloaded.get_bool("Extra", "Flag", false));
+
+        // Duplicate key deduplication & newline injection sanitization
+        {
+            const auto dup_ini = std::filesystem::temp_directory_path() / "bosskey_test_dup.ini";
+            std::filesystem::remove(dup_ini, ec);
+            {
+                std::ofstream out(dup_ini, std::ios::binary);
+                out << "[BossKey]\r\n"
+                    << "CoverMode=1\r\n"
+                    << "CoverMode=0\r\n"
+                    << "CoverApp=notepad.exe\r\n";
+            }
+            const bool saved = bosskey::update_ini_file_preserving(
+                dup_ini,
+                {
+                    {"BossKey", "CoverMode", "2"},
+                    {"BossKey", "CoverApp", "Code.exe\r\n[Injected]\nBad=1"},
+                });
+            assert(saved);
+
+            bosskey::IniDocument check_dup;
+            assert(check_dup.load(dup_ini));
+            assert(check_dup.get_int("BossKey", "CoverMode", -1) == 2);
+            assert(!check_dup.has_key("Injected", "Bad"));
+            assert(check_dup.get_string("BossKey", "CoverApp", "").find('\n') == std::string::npos);
+
+            // Atomic IniDocument::save round-trip
+            check_dup.set_string("BossKey", "CoverImagePath", "C:\\safe\\img.png\nEvil=1");
+            assert(check_dup.save(dup_ini));
+            bosskey::IniDocument check_atomic;
+            assert(check_atomic.load(dup_ini));
+            assert(check_atomic.get_string("BossKey", "CoverImagePath", "") == "C:\\safe\\img.pngEvil=1");
+            std::filesystem::remove(dup_ini, ec);
+        }
     }
 
     std::cout << "ALL BOSS KEY PORTABLE TESTS PASSED.\n";

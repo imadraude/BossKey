@@ -4,10 +4,13 @@
 #endif
 
 #include <windows.h>
+#include <windows.media.control.h>
 #include <unknwn.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -20,58 +23,21 @@ namespace bosskey::win {
 
 namespace media_detail {
 
-inline constexpr IID kIidIAsyncInfo = {
-    0x00000036, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
-};
 inline constexpr IID kIidSessionManagerStatics = {
     0x2050c4ee, 0x11a0, 0x57de, {0xae, 0xd7, 0xc9, 0x7c, 0x70, 0x33, 0x82, 0x45}
 };
 
-// WinRT ABI vtable slot indices (IInspectable occupies slots 0..5).
-inline constexpr std::size_t kVtableAsyncInfoStatus               = 7;  // IAsyncInfo::get_Status
-inline constexpr std::size_t kVtableAsyncOpGetResults              = 8;  // IAsyncOperation<T>::GetResults
-inline constexpr std::size_t kVtableSessionManagerStaticsReqAsync  = 6;  // IGlobalSystemMediaTransportControlsSessionManagerStatics::RequestAsync
-inline constexpr std::size_t kVtableSessionManagerGetSessions      = 7;  // IGlobalSystemMediaTransportControlsSessionManager::GetSessions
-inline constexpr std::size_t kVtableVectorViewGetAt                = 6;  // IVectorView<T>::GetAt
-inline constexpr std::size_t kVtableVectorViewSize                 = 7;  // IVectorView<T>::get_Size
-inline constexpr std::size_t kVtableSessionGetPlaybackInfo         = 9;  // IGlobalSystemMediaTransportControlsSession::GetPlaybackInfo
-inline constexpr std::size_t kVtableSessionTryPlayAsync            = 10; // IGlobalSystemMediaTransportControlsSession::TryPlayAsync
-inline constexpr std::size_t kVtableSessionTryPauseAsync           = 11; // IGlobalSystemMediaTransportControlsSession::TryPauseAsync
-inline constexpr std::size_t kVtablePlaybackInfoPlaybackStatus     = 7;  // IGlobalSystemMediaTransportControlsSessionPlaybackInfo::get_PlaybackStatus
-
-class ScopedMtaComInit {
-public:
-    ScopedMtaComInit() noexcept {
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-        if (hr == S_OK || hr == S_FALSE) {
-            should_uninit_ = true;
-            ok_ = true;
-        } else if (hr == RPC_E_CHANGED_MODE) {
-            ok_ = true;
-        }
-    }
-    ~ScopedMtaComInit() {
-        if (should_uninit_) {
-            CoUninitialize();
-        }
-    }
-    ScopedMtaComInit(const ScopedMtaComInit&) = delete;
-    ScopedMtaComInit& operator=(const ScopedMtaComInit&) = delete;
-
-    [[nodiscard]] bool ok() const noexcept { return ok_; }
-
-private:
-    bool ok_ = false;
-    bool should_uninit_ = false;
-};
-
 struct CombaseApi {
     using HStringHandle = void*;
+    using RoInitializeFn = HRESULT(WINAPI*)(int);
+    using RoUninitializeFn = void(WINAPI*)();
     using RoGetActivationFactoryFn = HRESULT(WINAPI*)(HStringHandle, REFIID, void**);
     using WindowsCreateStringFn = HRESULT(WINAPI*)(LPCWSTR, UINT32, HStringHandle*);
     using WindowsDeleteStringFn = HRESULT(WINAPI*)(HStringHandle);
 
     HMODULE module = nullptr;
+    RoInitializeFn ro_initialize = nullptr;
+    RoUninitializeFn ro_uninitialize = nullptr;
     RoGetActivationFactoryFn ro_get_activation_factory = nullptr;
     WindowsCreateStringFn create_string = nullptr;
     WindowsDeleteStringFn delete_string = nullptr;
@@ -81,6 +47,10 @@ struct CombaseApi {
             CombaseApi out;
             out.module = LoadLibraryW(L"combase.dll");
             if (out.module) {
+                out.ro_initialize = std::bit_cast<RoInitializeFn>(
+                    GetProcAddress(out.module, "RoInitialize"));
+                out.ro_uninitialize = std::bit_cast<RoUninitializeFn>(
+                    GetProcAddress(out.module, "RoUninitialize"));
                 out.ro_get_activation_factory = std::bit_cast<RoGetActivationFactoryFn>(
                     GetProcAddress(out.module, "RoGetActivationFactory"));
                 out.create_string = std::bit_cast<WindowsCreateStringFn>(
@@ -100,40 +70,150 @@ struct CombaseApi {
     }
 };
 
-template <typename Fn>
-[[nodiscard]] inline Fn vtable_fn(IUnknown* obj, std::size_t slot) noexcept {
-    auto* vtable = *reinterpret_cast<void***>(obj);
-    return std::bit_cast<Fn>(vtable[slot]);
+class ScopedWinRtMtaInit {
+public:
+    ScopedWinRtMtaInit() noexcept {
+        const auto& api = CombaseApi::get();
+        if (api.ro_initialize && api.ro_uninitialize) {
+            constexpr int kRoInitMultithreaded = 1;
+            const HRESULT hr = api.ro_initialize(kRoInitMultithreaded);
+            if (hr == S_OK || hr == S_FALSE) {
+                should_ro_uninit_ = true;
+                ok_ = true;
+                return;
+            }
+            if (hr == RPC_E_CHANGED_MODE) {
+                ok_ = true;
+                return;
+            }
+        }
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+        if (hr == S_OK || hr == S_FALSE) {
+            should_co_uninit_ = true;
+            ok_ = true;
+        } else if (hr == RPC_E_CHANGED_MODE) {
+            ok_ = true;
+        }
+    }
+    ~ScopedWinRtMtaInit() {
+        if (should_ro_uninit_) {
+            if (const auto uninit = CombaseApi::get().ro_uninitialize) {
+                uninit();
+            }
+        } else if (should_co_uninit_) {
+            CoUninitialize();
+        }
+    }
+    ScopedWinRtMtaInit(const ScopedWinRtMtaInit&) = delete;
+    ScopedWinRtMtaInit& operator=(const ScopedWinRtMtaInit&) = delete;
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+private:
+    bool ok_ = false;
+    bool should_ro_uninit_ = false;
+    bool should_co_uninit_ = false;
+};
+
+[[nodiscard]] inline bool same_com_object(IUnknown* a, IUnknown* b) noexcept {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    Microsoft::WRL::ComPtr<IUnknown> unk_a;
+    Microsoft::WRL::ComPtr<IUnknown> unk_b;
+    if (FAILED(a->QueryInterface(IID_PPV_ARGS(unk_a.GetAddressOf()))) ||
+        FAILED(b->QueryInterface(IID_PPV_ARGS(unk_b.GetAddressOf())))) {
+        return false;
+    }
+    return unk_a.Get() == unk_b.Get();
 }
 
-[[nodiscard]] inline bool await_async_op(IUnknown* async_op, DWORD max_wait_ms) noexcept {
+[[nodiscard]] inline bool await_async_op(IUnknown* async_op,
+                                         DWORD max_wait_ms,
+                                         const std::atomic<bool>& stop_requested) noexcept {
     if (!async_op) return false;
 
-    Microsoft::WRL::ComPtr<IUnknown> async_info;
-    if (FAILED(async_op->QueryInterface(kIidIAsyncInfo, reinterpret_cast<void**>(async_info.GetAddressOf()))) ||
-        !async_info) {
+    Microsoft::WRL::ComPtr<IAsyncInfo> async_info;
+    if (FAILED(async_op->QueryInterface(IID_PPV_ARGS(async_info.GetAddressOf()))) || !async_info) {
         return false;
     }
 
-    using GetStatusFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, int*);
-    const auto get_status = vtable_fn<GetStatusFn>(async_info.Get(), kVtableAsyncInfoStatus);
-
     const ULONGLONG start = GetTickCount64();
-    while (GetTickCount64() - start < max_wait_ms) {
-        int status = 0;
-        if (FAILED(get_status(async_info.Get(), &status))) {
+    while (!stop_requested.load(std::memory_order_acquire) &&
+           (GetTickCount64() - start < max_wait_ms)) {
+        ABI::Windows::Foundation::AsyncStatus status = ABI::Windows::Foundation::AsyncStatus::Error;
+        if (FAILED(async_info->get_Status(&status))) {
             return false;
         }
-        if (status == 1) { // AsyncStatus::Completed
+        if (status == ABI::Windows::Foundation::AsyncStatus::Completed) {
             return true;
         }
-        if (status > 1) { // Canceled=2, Error=3
+        if (status != ABI::Windows::Foundation::AsyncStatus::Started) {
             return false;
         }
         Sleep(2);
     }
     return false;
 }
+
+using MediaManager = ABI::Windows::Media::Control::IGlobalSystemMediaTransportControlsSessionManager;
+using MediaManagerStatics = ABI::Windows::Media::Control::IGlobalSystemMediaTransportControlsSessionManagerStatics;
+using MediaManagerOp = ABI::Windows::Foundation::IAsyncOperation<
+    ABI::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager*>;
+using MediaSessionList = ABI::Windows::Foundation::Collections::IVectorView<
+    ABI::Windows::Media::Control::GlobalSystemMediaTransportControlsSession*>;
+using MediaSession = ABI::Windows::Media::Control::IGlobalSystemMediaTransportControlsSession;
+using MediaOperation = ABI::Windows::Foundation::IAsyncOperation<bool>;
+
+struct TrackedMediaSession {
+    enum class State { pausing, paused, resuming, finished };
+
+    Microsoft::WRL::ComPtr<MediaSession> session;
+    Microsoft::WRL::ComPtr<MediaOperation> operation;
+    State state = State::pausing;
+    int resume_failures = 0;
+
+    void request_pause() noexcept {
+        if (session && SUCCEEDED(session->TryPauseAsync(operation.ReleaseAndGetAddressOf())) && operation) {
+            state = State::pausing;
+        } else {
+            operation.Reset();
+            state = State::finished;
+        }
+    }
+
+    void request_resume() noexcept {
+        if (session && SUCCEEDED(session->TryPlayAsync(operation.ReleaseAndGetAddressOf())) && operation) {
+            state = State::resuming;
+        } else {
+            operation.Reset();
+            state = State::finished;
+        }
+    }
+
+    void poll() noexcept {
+        if (!operation) return;
+        using ABI::Windows::Foundation::AsyncStatus;
+        Microsoft::WRL::ComPtr<IAsyncInfo> info;
+        AsyncStatus status = AsyncStatus::Error;
+        const bool has_status = SUCCEEDED(operation.As(&info)) && SUCCEEDED(info->get_Status(&status));
+        if (has_status && status == AsyncStatus::Started) return;
+
+        boolean result = false;
+        const bool completed = has_status && status == AsyncStatus::Completed;
+        const bool success = completed && SUCCEEDED(operation->GetResults(&result)) && result;
+        if (state == State::pausing) {
+            state = success ? State::paused : State::finished;
+        } else if (success) {
+            state = State::finished;
+            resume_failures = 0;
+        } else if (!completed || ++resume_failures >= 2) {
+            state = State::finished;
+        } else {
+            state = State::paused;
+        }
+        operation.Reset();
+    }
+};
 
 } // namespace media_detail
 
@@ -155,6 +235,7 @@ public:
     int pause_active_media() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            stop_requested_.store(false, std::memory_order_release);
             ensure_worker_locked();
             if (queue_.empty() || queue_.back() != Command::pause) {
                 queue_.push_back(Command::pause);
@@ -187,7 +268,7 @@ public:
                 paused_count_.store(0, std::memory_order_release);
                 return;
             }
-            queue_.push_back(Command::stop);
+            queue_.push_back(Command::drain);
         }
         cv_.notify_one();
         if (worker_.joinable()) {
@@ -199,6 +280,7 @@ public:
     void reset() noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            stop_requested_.store(true, std::memory_order_release);
             if (!worker_.joinable()) {
                 paused_count_.store(0, std::memory_order_release);
                 return;
@@ -214,7 +296,7 @@ public:
     }
 
 private:
-    enum class Command { pause, restore, stop };
+    enum class Command { pause, restore, poll, drain, stop };
 
     void ensure_worker_locked() {
         if (!worker_.joinable()) {
@@ -223,127 +305,121 @@ private:
     }
 
     void worker_loop() noexcept {
-        media_detail::ScopedMtaComInit com;
+        media_detail::ScopedWinRtMtaInit winrt;
+        bool restoring = false;
+        bool in_flight = false;
+        unsigned fast_polls_left = 0;
         for (;;) {
-            Command cmd = Command::stop;
+            Command cmd = Command::poll;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this] { return !queue_.empty(); });
-                cmd = queue_.front();
-                queue_.pop_front();
+                const auto has_command = [this] { return !queue_.empty(); };
+                if (in_flight) {
+                    // A stalled player can stay in Started indefinitely. Keep checking
+                    // for late completion, but let new commands wake us immediately.
+                    const auto delay = std::chrono::milliseconds(fast_polls_left ? 40 : 1000);
+                    if (fast_polls_left) --fast_polls_left;
+                    cv_.wait_for(lock, delay, has_command);
+                } else {
+                    cv_.wait(lock, has_command);
+                }
+                if (!queue_.empty()) {
+                    cmd = queue_.front();
+                    queue_.pop_front();
+                }
             }
 
-            if (cmd == Command::stop) {
+            if (cmd == Command::stop) break;
+            if (cmd == Command::drain) {
+                if (winrt.ok()) {
+                    const ULONGLONG start = GetTickCount64();
+                    in_flight = update_transport(true, true);
+                    while (in_flight && GetTickCount64() - start < 500) {
+                        Sleep(20);
+                        in_flight = update_transport(true, false);
+                    }
+                }
                 break;
             }
-            if (!com.ok()) {
+            if (!winrt.ok()) {
                 continue;
             }
             if (cmd == Command::pause) {
+                restoring = false;
                 execute_pause();
             } else if (cmd == Command::restore) {
-                execute_restore();
+                restoring = true;
             }
+            if (cmd == Command::pause || cmd == Command::restore) fast_polls_left = 50;
+            in_flight = update_transport(restoring, cmd == Command::restore);
         }
 
-        // Release all WinRT/COM objects on the MTA thread before CoUninitialize().
-        paused_sessions_.clear();
+        // Release all WinRT/COM objects on the MTA thread before uninitializing WinRT/COM.
+        tracked_sessions_.clear();
         manager_.Reset();
         paused_count_.store(0, std::memory_order_release);
     }
 
     void execute_pause() noexcept {
-        if (!paused_sessions_.empty()) {
-            return;
-        }
-
-        IUnknown* manager = ensure_manager();
+        media_detail::MediaManager* manager = ensure_manager();
         if (!manager) return;
 
-        using GetSessionsFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-        const auto get_sessions = media_detail::vtable_fn<GetSessionsFn>(
-            manager, media_detail::kVtableSessionManagerGetSessions);
-        Microsoft::WRL::ComPtr<IUnknown> session_list;
-        if (FAILED(get_sessions(manager, session_list.GetAddressOf())) || !session_list) {
+        Microsoft::WRL::ComPtr<media_detail::MediaSessionList> session_list;
+        if (FAILED(manager->GetSessions(session_list.GetAddressOf())) || !session_list) {
             return;
         }
-
-        using GetSizeFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, UINT32*);
-        using GetAtFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, UINT32, IUnknown**);
-        const auto get_size = media_detail::vtable_fn<GetSizeFn>(
-            session_list.Get(), media_detail::kVtableVectorViewSize);
-        const auto get_at = media_detail::vtable_fn<GetAtFn>(
-            session_list.Get(), media_detail::kVtableVectorViewGetAt);
 
         UINT32 count = 0;
-        if (FAILED(get_size(session_list.Get(), &count))) {
+        if (FAILED(session_list->get_Size(&count))) {
             return;
         }
 
+        using namespace ABI::Windows::Media::Control;
+        using media_detail::TrackedMediaSession;
         for (UINT32 i = 0; i < count; ++i) {
-            Microsoft::WRL::ComPtr<IUnknown> session;
-            if (FAILED(get_at(session_list.Get(), i, session.GetAddressOf())) || !session) {
-                continue;
-            }
+            Microsoft::WRL::ComPtr<media_detail::MediaSession> session;
+            if (FAILED(session_list->GetAt(i, session.GetAddressOf())) || !session) continue;
+            if (std::ranges::any_of(tracked_sessions_, [&](const TrackedMediaSession& tracked) {
+                    return media_detail::same_com_object(tracked.session.Get(), session.Get());
+                })) continue;
 
-            using GetPlaybackInfoFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-            const auto get_playback_info = media_detail::vtable_fn<GetPlaybackInfoFn>(
-                session.Get(), media_detail::kVtableSessionGetPlaybackInfo);
-            Microsoft::WRL::ComPtr<IUnknown> playback_info;
-            if (FAILED(get_playback_info(session.Get(), playback_info.GetAddressOf())) || !playback_info) {
-                continue;
-            }
+            Microsoft::WRL::ComPtr<IGlobalSystemMediaTransportControlsSessionPlaybackInfo> playback_info;
+            if (FAILED(session->GetPlaybackInfo(playback_info.GetAddressOf())) || !playback_info) continue;
 
-            using GetPlaybackStatusFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, int*);
-            const auto get_playback_status = media_detail::vtable_fn<GetPlaybackStatusFn>(
-                playback_info.Get(), media_detail::kVtablePlaybackInfoPlaybackStatus);
-            int status = 0;
-            if (FAILED(get_playback_status(playback_info.Get(), &status))) {
-                continue;
-            }
-
-            // GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing == 4
-            if (status == 4) {
-                using TryPauseAsyncFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-                const auto try_pause = media_detail::vtable_fn<TryPauseAsyncFn>(
-                    session.Get(), media_detail::kVtableSessionTryPauseAsync);
-                Microsoft::WRL::ComPtr<IUnknown> pause_op;
-                if (SUCCEEDED(try_pause(session.Get(), pause_op.GetAddressOf())) && pause_op) {
-                    (void)media_detail::await_async_op(pause_op.Get(), 150);
-                }
-                paused_sessions_.push_back(std::move(session));
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus status{};
+            if (SUCCEEDED(playback_info->get_PlaybackStatus(&status)) &&
+                status == GlobalSystemMediaTransportControlsSessionPlaybackStatus_Playing) {
+                auto& tracked = tracked_sessions_.emplace_back();
+                tracked.session = std::move(session);
+                tracked.request_pause();
             }
         }
-        paused_count_.store(paused_sessions_.size(), std::memory_order_release);
     }
 
-    void execute_restore() noexcept {
-        if (paused_sessions_.empty()) {
-            paused_count_.store(0, std::memory_order_release);
-            return;
-        }
-
-        for (auto& session : paused_sessions_) {
-            if (!session) continue;
-            using TryPlayAsyncFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-            const auto try_play = media_detail::vtable_fn<TryPlayAsyncFn>(
-                session.Get(), media_detail::kVtableSessionTryPlayAsync);
-            Microsoft::WRL::ComPtr<IUnknown> play_op;
-            if (SUCCEEDED(try_play(session.Get(), play_op.GetAddressOf())) && play_op) {
-                (void)media_detail::await_async_op(play_op.Get(), 150);
+    bool update_transport(bool restoring, bool retry_paused) noexcept {
+        using State = media_detail::TrackedMediaSession::State;
+        bool in_flight = false;
+        std::size_t paused = 0;
+        for (auto& tracked : tracked_sessions_) {
+            const State before = tracked.state;
+            tracked.poll();
+            if (restoring && tracked.state == State::paused && (retry_paused || before == State::pausing)) {
+                tracked.request_resume();
+            } else if (!restoring && before == State::resuming && tracked.state == State::finished) {
+                tracked.request_pause();
             }
+            in_flight |= static_cast<bool>(tracked.operation);
+            if (tracked.state == State::paused || tracked.state == State::resuming) ++paused;
         }
-        paused_sessions_.clear();
-        paused_count_.store(0, std::memory_order_release);
+        std::erase_if(tracked_sessions_, [](const auto& tracked) { return tracked.state == State::finished; });
+        paused_count_.store(paused, std::memory_order_release);
+        return in_flight;
     }
 
-    IUnknown* ensure_manager() noexcept {
+    media_detail::MediaManager* ensure_manager() noexcept {
         if (manager_) {
-            using GetSessionsFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-            const auto get_sessions = media_detail::vtable_fn<GetSessionsFn>(
-                manager_.Get(), media_detail::kVtableSessionManagerGetSessions);
-            Microsoft::WRL::ComPtr<IUnknown> test_list;
-            if (SUCCEEDED(get_sessions(manager_.Get(), test_list.GetAddressOf())) && test_list) {
+            Microsoft::WRL::ComPtr<media_detail::MediaSessionList> test_list;
+            if (SUCCEEDED(manager_->GetSessions(test_list.GetAddressOf())) && test_list) {
                 return manager_.Get();
             }
             manager_.Reset();
@@ -360,7 +436,7 @@ private:
             return nullptr;
         }
 
-        Microsoft::WRL::ComPtr<IUnknown> statics;
+        Microsoft::WRL::ComPtr<media_detail::MediaManagerStatics> statics;
         const HRESULT hr_factory = api.ro_get_activation_factory(
             hclass, media_detail::kIidSessionManagerStatics,
             reinterpret_cast<void**>(statics.GetAddressOf()));
@@ -369,32 +445,27 @@ private:
             return nullptr;
         }
 
-        using RequestAsyncFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-        const auto request_async = media_detail::vtable_fn<RequestAsyncFn>(
-            statics.Get(), media_detail::kVtableSessionManagerStaticsReqAsync);
-        Microsoft::WRL::ComPtr<IUnknown> async_op;
-        if (FAILED(request_async(statics.Get(), async_op.GetAddressOf())) || !async_op) {
+        Microsoft::WRL::ComPtr<media_detail::MediaManagerOp> async_op;
+        if (FAILED(statics->RequestAsync(async_op.GetAddressOf())) || !async_op) {
             return nullptr;
         }
 
-        if (media_detail::await_async_op(async_op.Get(), 300)) {
-            using GetResultsFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown**);
-            const auto get_results = media_detail::vtable_fn<GetResultsFn>(
-                async_op.Get(), media_detail::kVtableAsyncOpGetResults);
-            (void)get_results(async_op.Get(), manager_.GetAddressOf());
+        if (media_detail::await_async_op(async_op.Get(), 1200, stop_requested_)) {
+            (void)async_op->GetResults(manager_.GetAddressOf());
         }
         return manager_.Get();
     }
 
     // Owned exclusively by the MTA worker thread.
-    Microsoft::WRL::ComPtr<IUnknown> manager_;
-    std::vector<Microsoft::WRL::ComPtr<IUnknown>> paused_sessions_;
+    Microsoft::WRL::ComPtr<media_detail::MediaManager> manager_;
+    std::vector<media_detail::TrackedMediaSession> tracked_sessions_;
 
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Command> queue_;
     std::thread worker_;
     std::atomic<std::size_t> paused_count_{0};
+    std::atomic<bool> stop_requested_{false};
 };
 
 } // namespace bosskey::win

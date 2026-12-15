@@ -78,37 +78,64 @@ namespace bosskey::win {
 }
 
 inline bool activate_window_foreground(HWND window, HWND anchor = nullptr,
-                                       bool raise_without_zorder = false) noexcept {
+                                       bool raise_to_top = false) noexcept {
     if (!window || !IsWindow(window)) return false;
-    if (raise_without_zorder) {
+    if (raise_to_top) {
         SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     if (GetForegroundWindow() == window) return true;
 
     const HWND current_fg = GetForegroundWindow();
-    const HWND attach_target = (current_fg && IsWindow(current_fg)) ? current_fg : anchor;
     if (SetForegroundWindow(window) && GetForegroundWindow() == window) {
         SetActiveWindow(window);
+        SetFocus(window);
         return true;
     }
 
-    if (attach_target && IsWindow(attach_target) && !IsHungAppWindow(attach_target)) {
+    auto try_attach_activate = [&](HWND attach_target) noexcept -> bool {
+        if (!attach_target || !IsWindow(attach_target) || IsHungAppWindow(attach_target)) {
+            return false;
+        }
         const DWORD current_tid = GetCurrentThreadId();
         const DWORD fg_tid = GetWindowThreadProcessId(attach_target, nullptr);
-        if (fg_tid && fg_tid != current_tid && AttachThreadInput(current_tid, fg_tid, TRUE)) {
+        if (!fg_tid || fg_tid == current_tid) {
+            return false;
+        }
+        // Probe target responsiveness briefly before AttachThreadInput so a stalling/fullscreen
+        // game thread can never freeze BossKey's UI thread during panic activation.
+        DWORD_PTR probe = 0;
+        if (SendMessageTimeoutW(attach_target, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 40, &probe) == 0) {
+            return false;
+        }
+        if (AttachThreadInput(current_tid, fg_tid, TRUE)) {
+            (void)AllowSetForegroundWindow(ASFW_ANY);
             BringWindowToTop(window);
             (void)SetForegroundWindow(window);
             SetActiveWindow(window);
+            SetFocus(window);
             AttachThreadInput(current_tid, fg_tid, FALSE);
         }
+        return GetForegroundWindow() == window;
+    };
+
+    if (try_attach_activate(current_fg)) {
+        return true;
+    }
+    if (anchor && anchor != current_fg) {
+        (void)try_attach_activate(anchor);
     }
     return GetForegroundWindow() == window;
 }
 
 inline void restore_window_foreground(HWND target) noexcept {
-    if (!target || !IsWindow(target)) return;
+    if (!target || !IsWindow(target) || !IsWindowVisible(target) || IsHungAppWindow(target)) return;
     if (GetForegroundWindow() == target) return;
+    const HWND current_fg = GetForegroundWindow();
+    if (current_fg && IsHungAppWindow(current_fg)) {
+        (void)SetForegroundWindow(target);
+        return;
+    }
     const DWORD current_tid = GetCurrentThreadId();
     const DWORD target_tid = GetWindowThreadProcessId(target, nullptr);
     const bool attached = (target_tid && target_tid != current_tid)

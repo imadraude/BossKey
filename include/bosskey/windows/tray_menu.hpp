@@ -279,6 +279,12 @@ public:
         return max_w;
     }
 
+    static void dismiss_active() noexcept {
+        if (active_popup_ && IsWindow(active_popup_)) {
+            PostMessageW(active_popup_, WM_CLOSE, 0, 0);
+        }
+    }
+
     [[nodiscard]] static int track(HINSTANCE instance, HWND owner, POINT cursor,
                                    const std::vector<TrayMenuItem>& items,
                                    bool allow_capture,
@@ -317,7 +323,7 @@ public:
         State state{items, layout, scale, pos};
         const HWND popup = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            wc.lpszClassName, L"Boss Key · Меню", WS_POPUP,
+            wc.lpszClassName, L"Меню BossKey", WS_POPUP,
             pos.x, pos.y, px_w, px_h,
             nullptr, nullptr, instance, &state);
         if (!popup) return 0;
@@ -336,18 +342,25 @@ public:
         bosskey::win::theme::set_layered_blur_region(popup, true, blur_l, blur_t, blur_r, blur_b,
                                                     std::max(8, blur_cr * 2));
 
+        active_popup_ = popup;
         if (owner && IsWindow(owner) && IsWindowVisible(owner)) (void)SetForegroundWindow(owner);
         ShowWindow(popup, SW_SHOW);
         (void)SetForegroundWindow(popup);
 
         MSG msg{};
-        while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (msg.message == WM_QUIT) {
-                PostQuitMessage(static_cast<int>(msg.wParam));
+        while (!state.done) {
+            const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+            if (gm <= 0) {
+                if (gm == 0) {
+                    PostQuitMessage(static_cast<int>(msg.wParam));
+                }
                 break;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if (active_popup_ == popup) {
+            active_popup_ = nullptr;
         }
 
         const bool still_foreground = (GetForegroundWindow() == popup);
@@ -363,6 +376,8 @@ public:
     }
 
 private:
+    inline static thread_local HWND active_popup_ = nullptr;
+
     struct State {
         State(const std::vector<TrayMenuItem>& items_ref,
               const TrayMenuLayout& layout_ref,

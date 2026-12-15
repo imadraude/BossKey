@@ -21,12 +21,8 @@ jobs:
       - name: Build (Release)
         run: cmake --build build --config Release
 
-      - name: Run core & Windows unit tests
-        run: ctest --test-dir build -C Release --output-on-failure -E bosskey_windows_isolated
-
-      - name: Run isolated desktop cover test (best-effort on headless runner)
-        continue-on-error: true
-        run: ctest --test-dir build -C Release --output-on-failure -R bosskey_windows_isolated
+      - name: Run tests, including the isolated desktop
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 30
 
       - name: Package portable ZIP
         run: cpack --config build/CPackConfig.cmake -C Release -B dist

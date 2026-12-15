@@ -52,7 +52,7 @@ public:
     enum class PickerFilter { all, running, presets };
 
     static constexpr float kBaseW = 588.0f;
-    static constexpr float kBaseH = 564.0f;
+    static constexpr float kBaseH = 674.0f;
 
     BossKeySettingsForm() = default;
     ~BossKeySettingsForm();
@@ -96,9 +96,18 @@ private:
         kIdPickApps = 20,
         kIdBrowseImg = 21,
         kIdResetImg = 22,
+        kIdCaptureScreen = 23,
+        kIdStyleLive = 24,
+        kIdStyleImage = 25,
+        kIdLiveScenePrev = 26,
+        kIdLiveSceneNext = 27,
+        kIdLiveSceneAuto = 28,
         kIdChkMuteAudio = 30,
         kIdChkPauseMedia = 31,
         kIdChkIndicator = 32,
+        kIdPauseOff = 33,
+        kIdPauseEsc = 34,
+        kIdPauseFreeze = 35,
         kIdSave = 40,
         kIdForceRestore = 41,
         kIdCancel = 42,
@@ -116,7 +125,8 @@ private:
     };
 
     static constexpr const wchar_t* kWindowClass = L"StandaloneBossKeySettings";
-    static constexpr int kPickerVisibleRows = 9;
+    static constexpr int kPickerVisibleRows = 12;
+    static constexpr UINT_PTR kCaptureTimerId = 101;
 
     void reload_from_ini();
     void ensure_window();
@@ -134,6 +144,7 @@ private:
     void rebuild_filtered_candidates();
     void toggle_picker_row(int visible_row);
     void apply_picker_selection();
+    void capture_current_screen();
     void save_and_close();
     void handle_click(int id);
     void ensure_d2d();
@@ -147,6 +158,7 @@ private:
     HMODULE rich_edit_module_ = nullptr;
     HWND hwnd_ = nullptr;
     HWND previous_foreground_ = nullptr;
+    DWORD previous_foreground_pid_ = 0;
     HWND edit_apps_ = nullptr;
     HWND edit_image_ = nullptr;
     HWND edit_search_ = nullptr;
@@ -154,7 +166,7 @@ private:
     float dip_w_ = kBaseW;
     float dip_h_ = kBaseH;
     int phys_w_ = 588;
-    int phys_h_ = 564;
+    int phys_h_ = 674;
     bool allow_capture_ = false;
     Page page_ = Page::settings;
     PickerFilter picker_filter_ = PickerFilter::all;
@@ -164,6 +176,8 @@ private:
 
     std::filesystem::path settings_path_;
     std::filesystem::path exe_path_;
+    std::wstring capture_status_;
+    bool capture_status_error_ = false;
     bosskey::boss_key::BossKeyConfig draft_;
     std::unordered_map<std::string, std::string> selected_selectors_;
     std::vector<boss_form_detail::PickerCandidate> all_candidates_;
