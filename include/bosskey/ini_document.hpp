@@ -1,5 +1,6 @@
 #pragma once
 #include <chrono>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -281,6 +282,7 @@ public:
         std::string content(
             (std::istreambuf_iterator<char>(in)),
             std::istreambuf_iterator<char>());
+        if (in.bad()) return false;
         if (content.size() >= 2 &&
             static_cast<unsigned char>(content[0]) == 0xFFu &&
             static_cast<unsigned char>(content[1]) == 0xFEu) {
@@ -413,11 +415,10 @@ public:
         if (raw.empty()) {
             return fallback;
         }
-        try {
-            return std::stoi(raw);
-        } catch (...) {
-            return fallback;
-        }
+        int value = 0;
+        const auto end = raw.data() + raw.size();
+        const auto parsed = std::from_chars(raw.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end ? value : fallback;
     }
 
     [[nodiscard]] bool get_bool(

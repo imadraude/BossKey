@@ -54,6 +54,13 @@ public:
     static constexpr float kBaseW = 588.0f;
     static constexpr float kBaseH = 674.0f;
 
+    // Keep the entire fixed layout and its hit targets inside the work area.
+    [[nodiscard]] static UINT fitted_dpi(UINT dpi, int width, int height) noexcept {
+        const auto fit = std::min(static_cast<float>(width - 24) / kBaseW,
+                                  static_cast<float>(height - 24) / kBaseH);
+        return std::min(dpi, static_cast<UINT>(std::max(1.0f, 96.0f * fit)));
+    }
+
     BossKeySettingsForm() = default;
     ~BossKeySettingsForm();
 
@@ -72,6 +79,7 @@ public:
     }
 
     void set_capture_allowed(bool allow_capture) noexcept;
+    [[nodiscard]] bool capture_error() const noexcept { return !affinity_ok_; }
 
     void set_callbacks(std::function<void(const bosskey::boss_key::BossKeyConfig&)> on_saved,
                        std::function<void()> on_force_restore) {
@@ -135,12 +143,12 @@ private:
     static void set_edit_text(HWND edit, const std::wstring& text);
     [[nodiscard]] static std::wstring get_edit_text(HWND edit);
     void position_window(HWND anchor);
-    void on_dpi_changed(UINT new_dpi, const RECT* suggested_rect);
+    void fit_window(HMONITOR mon, UINT monitor_dpi, const RECT* suggested_rect);
     void layout_edits();
     void sync_controls_to_page();
     void open_picker_page();
     void refresh_picker_candidates();
-    [[nodiscard]] bool is_selector_selected(std::string_view selector, std::string_view process) const;
+    [[nodiscard]] bool is_selector_selected(std::string_view selector) const;
     void rebuild_filtered_candidates();
     void toggle_picker_row(int visible_row);
     void apply_picker_selection();
@@ -168,6 +176,7 @@ private:
     int phys_w_ = 588;
     int phys_h_ = 674;
     bool allow_capture_ = false;
+    bool affinity_ok_ = true;
     Page page_ = Page::settings;
     PickerFilter picker_filter_ = PickerFilter::all;
     int hovered_id_ = 0;
@@ -179,7 +188,7 @@ private:
     std::wstring capture_status_;
     bool capture_status_error_ = false;
     bosskey::boss_key::BossKeyConfig draft_;
-    std::unordered_map<std::string, std::string> selected_selectors_;
+    std::vector<std::string> selected_selectors_;
     std::vector<boss_form_detail::PickerCandidate> all_candidates_;
     std::vector<std::size_t> filtered_indices_;
     std::vector<boss_form_detail::HitZone> zones_;

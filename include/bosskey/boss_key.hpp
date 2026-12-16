@@ -1,5 +1,8 @@
 #pragma once
 #include "bosskey/ini_document.hpp"
+#ifdef _WIN32
+#include "bosskey/windows/win_utils.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -158,12 +161,13 @@ inline constexpr int kLiveSceneCount = static_cast<int>(LiveSceneKind::assets);
     // For 3+ monitors, walk deterministic distinct scenes avoiding primary and second.
     const int base_idx = static_cast<int>(base) - 1;
     const int sec_idx = static_cast<int>(second) - 1;
-    const int offset = static_cast<int>(monitor_index);
-    for (int tries = 0; tries < kLiveSceneCount; ++tries) {
-        const int cand = (base_idx + offset + tries) % kLiveSceneCount;
-        if (cand != base_idx && cand != sec_idx) {
-            return static_cast<LiveSceneKind>(cand + 1);
-        }
+    // Enumerate the remaining slots once, skipping the companion wherever it occurs.
+    auto remaining = (monitor_index - 2) % (kLiveSceneCount - 2);
+    for (int offset = 2; offset <= kLiveSceneCount + 1; ++offset) {
+        const int cand = (base_idx + offset) % kLiveSceneCount;
+        if (cand == base_idx || cand == sec_idx) continue;
+        if (remaining == 0) return static_cast<LiveSceneKind>(cand + 1);
+        --remaining;
     }
     return second;
 }
@@ -392,15 +396,12 @@ struct WindowPreset {
     if (trimmed.empty()) return {};
 
     // Support both legacy "ahk_exe Foo.exe" and plain "Foo.exe".
-    if (trimmed.size() > 7 && iequals_ascii(trimmed.substr(0, 7), "ahk_exe")) {
-        const std::string_view rest = trim_ascii(trimmed.substr(7));
-        if (!rest.empty()) {
-            const std::size_t ws = rest.find_first_of(" \t");
-            return std::string(ws == std::string_view::npos ? rest : rest.substr(0, ws));
-        }
+    if (trimmed.size() > 7 && iequals_ascii(trimmed.substr(0, 7), "ahk_exe") &&
+        (trimmed[7] == ' ' || trimmed[7] == '\t')) {
+        return std::string(trim_ascii(trimmed.substr(7)));
     }
     if (trimmed.size() > 4 && iequals_ascii(trimmed.substr(trimmed.size() - 4), ".exe") &&
-        trimmed.find(' ') == std::string_view::npos) {
+        !iequals_ascii(trimmed.substr(0, 9), "ahk_class")) {
         return std::string(trimmed);
     }
     return {};
@@ -418,22 +419,38 @@ struct WindowPreset {
     return std::string(trimmed);
 }
 
+[[nodiscard]] inline bool selector_equal(std::string_view a, std::string_view b) {
+#ifdef _WIN32
+    if (!a.empty() && !b.empty()) {
+        const auto left = win::to_wide(a);
+        const auto right = win::to_wide(b);
+        return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                                    right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+    }
+#endif
+    return iequals_ascii(a, b);
+}
+
 [[nodiscard]] inline bool selector_matches_window(std::string_view selector,
                                                   std::string_view process_name,
                                                   std::string_view window_class,
-                                                  std::string_view window_title) noexcept {
+                                                  std::string_view window_title) {
     const std::string_view trimmed = trim_ascii(selector);
     if (trimmed.empty()) return false;
 
     if (const std::string proc = extract_process_name(trimmed); !proc.empty()) {
-        return iequals_ascii(proc, process_name);
+        return selector_equal(proc, process_name);
     }
     if (trimmed.size() > 9 && iequals_ascii(trimmed.substr(0, 9), "ahk_class")) {
         const std::string_view cls = trim_ascii(trimmed.substr(9));
-        return !cls.empty() && iequals_ascii(cls, window_class);
+        return !cls.empty() && selector_equal(cls, window_class);
     }
     // Plain title substring fallback.
-    return !window_title.empty() && icontains_ascii(window_title, trimmed);
+#ifdef _WIN32
+    return win::icontains_utf8(window_title, trimmed);
+#else
+    return icontains_ascii(window_title, trimmed);
+#endif
 }
 
 [[nodiscard]] inline std::string path_to_utf8(const std::filesystem::path& p) {
@@ -524,11 +541,25 @@ struct WindowPreset {
         trim_ascii(cover_apps_raw).empty() ? kDefaultCoverApps : cover_apps_raw;
     for (const auto& selector : parse_cover_apps(effective_cover_apps)) {
         if (const std::string proc = extract_process_name(selector);
-            !proc.empty() && iequals_ascii(proc, trimmed)) {
+            !proc.empty() && selector_equal(proc, trimmed)) {
             return false;
         }
     }
     return true;
+}
+
+[[nodiscard]] inline bool can_send_game_escape(std::string_view process_name,
+                                               std::string_view cover_apps_raw,
+                                               std::string_view focused_class) {
+    if (!can_freeze_process(process_name, cover_apps_raw)) return false;
+    // Esc can discard an edit or dismiss a dialog. Protect known work applications
+    // even when the user has removed them from the cover priority list.
+    for (const auto& app : boss_window_presets())
+        if (selector_equal(process_name, app.process)) return false;
+    return !iequals_ascii(focused_class, "Edit") &&
+           !iequals_ascii(focused_class, "Scintilla") &&
+           !iequals_ascii(focused_class, "#32770") &&
+           !iequals_ascii(focused_class.substr(0, 8), "RichEdit");
 }
 
 enum class GamePauseMode : int {
@@ -556,6 +587,16 @@ struct BossKeyConfig {
     bool mute_audio = true;
     bool show_indicator = true;
     GamePauseMode game_pause_mode = GamePauseMode::disabled;
+
+    [[nodiscard]] std::filesystem::path image_path() const {
+        if (cover_style != CoverStyle::custom_image || cover_image_path.find('\0') != std::string::npos)
+            return {};
+        try {
+            return path_from_utf8(cover_image_path);
+        } catch (const std::system_error&) {
+            return {};
+        }
+    }
 
     [[nodiscard]] bool freeze_process() const noexcept {
         return game_pause_mode == GamePauseMode::freeze_process;

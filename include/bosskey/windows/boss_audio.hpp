@@ -21,9 +21,9 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace bosskey::win {
@@ -61,7 +61,7 @@ inline constexpr HRESULT kAudclntEDeviceInvalidated = static_cast<HRESULT>(0x888
     }
     if (device) {
         DWORD state = 0;
-        if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE) {
+        if (SUCCEEDED(device->GetState(&state)) && state != DEVICE_STATE_ACTIVE) {
             return true;
         }
     }
@@ -123,7 +123,8 @@ public:
 
     // Mutes all active, currently-unmuted render and capture endpoints that are not already tracked.
     // Returns the number of endpoints that could not be inspected or muted.
-    int mute() {
+    template<class Progress>
+    int mute(Progress report) {
         detail::ScopedComInit com;
         if (!com.ok()) {
             return 1;
@@ -149,14 +150,6 @@ public:
             return 1;
         }
 
-        std::unordered_set<std::wstring> already_saved;
-        already_saved.reserve(saved_.size());
-        for (const auto& entry : saved_) {
-            if (!entry.device_id.empty()) {
-                already_saved.insert(entry.device_id);
-            }
-        }
-
         int failures = 0;
         for (UINT i = 0; i < count; ++i) {
             Microsoft::WRL::ComPtr<IMMDevice> device;
@@ -166,7 +159,8 @@ public:
             }
 
             std::wstring device_id = detail::get_endpoint_id(device.Get());
-            if (!device_id.empty() && already_saved.contains(device_id)) {
+            if (device_id.empty()) {
+                ++failures;
                 continue;
             }
 
@@ -178,25 +172,31 @@ public:
                 continue;
             }
 
-            BOOL original_mute = FALSE;
-            if (FAILED(volume->GetMute(&original_mute))) {
-                ++failures;
-                continue;
-            }
-            if (original_mute) {
-                continue;
-            }
-
-            if (FAILED(volume->SetMute(TRUE, nullptr))) {
-                ++failures;
-                continue;
-            }
-            if (!device_id.empty()) {
-                already_saved.insert(device_id);
-            }
-            saved_.push_back(SavedEndpoint{std::move(device), std::move(volume), std::move(device_id), false});
+            const auto count_before = saved_.size();
+            if (!mute_endpoint(std::move(device), std::move(volume), std::move(device_id))) ++failures;
+            // Publish each success before another device can block in its driver.
+            if (saved_.size() != count_before) report(saved_device_ids());
         }
         return failures;
+    }
+
+    int mute() { return mute([](const auto&) {}); }
+
+    bool mute_endpoint(Microsoft::WRL::ComPtr<IMMDevice> device,
+                       Microsoft::WRL::ComPtr<IAudioEndpointVolume> volume, std::wstring id) {
+        if (!volume || id.empty()) return false;
+        auto prior = std::ranges::find(saved_, id, &SavedEndpoint::device_id);
+        BOOL muted = FALSE;
+        if (FAILED(volume->GetMute(&muted))) return false;
+        if (!muted && FAILED(volume->SetMute(TRUE, nullptr))) return false;
+        if (prior != saved_.end()) {
+            // A reconnected endpoint can reuse its ID but invalidate both COM interfaces.
+            prior->device = std::move(device);
+            prior->volume = std::move(volume);
+        } else if (!muted) {
+            track_endpoint(std::move(device), std::move(volume), std::move(id));
+        }
+        return true;
     }
 
     // Restores mute state on endpoints muted by this controller.
@@ -221,7 +221,7 @@ public:
     }
 
     // Best-effort crash recovery: unmutes active endpoints previously persisted by device ID.
-    static int unmute_device_ids(const std::vector<std::wstring>& ids) {
+    static int unmute_device_ids(std::vector<std::wstring>& ids) {
         if (ids.empty()) return 0;
         detail::ScopedComInit com;
         if (!com.ok()) return static_cast<int>(ids.size());
@@ -234,32 +234,21 @@ public:
             return static_cast<int>(ids.size());
         }
 
-        int failures = 0;
-        for (const auto& id : ids) {
-            if (id.empty()) continue;
+        std::erase_if(ids, [&](const auto& id) {
             Microsoft::WRL::ComPtr<IMMDevice> device;
             const HRESULT get_hr = enumerator->GetDevice(id.c_str(), device.GetAddressOf());
-            if (FAILED(get_hr) || !device) {
-                if (!detail::is_endpoint_gone(nullptr, get_hr)) ++failures;
-                continue;
-            }
+            if (FAILED(get_hr) || !device) return detail::is_endpoint_gone(nullptr, get_hr);
             DWORD state = 0;
-            if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE) {
-                continue;
-            }
+            if (FAILED(device->GetState(&state))) return false;
+            if (state != DEVICE_STATE_ACTIVE) return true;
             Microsoft::WRL::ComPtr<IAudioEndpointVolume> volume;
             const HRESULT act_hr = device->Activate(detail::kIidIAudioEndpointVolume, CLSCTX_ALL, nullptr,
                                                     reinterpret_cast<void**>(volume.GetAddressOf()));
-            if (FAILED(act_hr) || !volume) {
-                if (!detail::is_endpoint_gone(device.Get(), act_hr)) ++failures;
-                continue;
-            }
+            if (FAILED(act_hr) || !volume) return detail::is_endpoint_gone(device.Get(), act_hr);
             const HRESULT unmute_hr = volume->SetMute(FALSE, nullptr);
-            if (FAILED(unmute_hr) && !detail::is_endpoint_gone(device.Get(), unmute_hr)) {
-                ++failures;
-            }
-        }
-        return failures;
+            return SUCCEEDED(unmute_hr) || detail::is_endpoint_gone(device.Get(), unmute_hr);
+        });
+        return static_cast<int>(ids.size());
     }
 
     void track_endpoint(Microsoft::WRL::ComPtr<IMMDevice> device,
@@ -287,197 +276,166 @@ private:
 // Runs BossAudioController mute/restore on a dedicated MTA worker thread so COM RPCs
 // to AudioSrv / virtual audio drivers (Voicemod, NVIDIA HDMI, Steam Streaming) can
 // never stall BossKey's UI thread during panic activation or restore.
-class BossAsyncAudioController {
-public:
-    BossAsyncAudioController() = default;
-    ~BossAsyncAudioController() { stop_without_restore(); }
+template<class Backend>
+class AsyncAudioWorker {
+    using Ids = std::vector<std::wstring>;
+    enum class Command { mute, restore, stop };
+    struct State {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::condition_variable done;
+        std::deque<Command> queue;
+        Ids saved;
+        Ids recovered;
+        Ids restoring;
+        HWND hwnd = nullptr;
+        UINT message = 0;
+        bool running = false;
+        bool busy = false;
+        bool closing = false;
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    std::thread worker_;
 
-    BossAsyncAudioController(const BossAsyncAudioController&) = delete;
-    BossAsyncAudioController& operator=(const BossAsyncAudioController&) = delete;
+public:
+    AsyncAudioWorker() = default;
+    ~AsyncAudioWorker() { stop_without_restore(); }
+    AsyncAudioWorker(const AsyncAudioWorker&) = delete;
+    AsyncAudioWorker& operator=(const AsyncAudioWorker&) = delete;
 
     void set_notify_window(HWND hwnd, UINT msg) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        notify_hwnd_ = hwnd;
-        notify_msg_ = msg;
+        std::lock_guard lock(state_->mutex);
+        state_->hwnd = hwnd;
+        state_->message = msg;
     }
 
     [[nodiscard]] bool has_saved() const noexcept {
-        return has_saved_.load(std::memory_order_acquire) ||
-               in_flight_.load(std::memory_order_acquire);
+        std::lock_guard lock(state_->mutex);
+        return state_->busy || !state_->saved.empty() || !state_->recovered.empty() || !state_->restoring.empty();
     }
 
-    [[nodiscard]] std::vector<std::wstring> saved_device_ids() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return saved_ids_snapshot_;
+    [[nodiscard]] Ids saved_device_ids() const {
+        std::lock_guard lock(state_->mutex);
+        Ids ids = state_->saved;
+        for (const auto* list : {&state_->recovered, &state_->restoring})
+            for (const auto& id : *list)
+                if (std::ranges::find(ids, id) == ids.end()) ids.push_back(id);
+        return ids;
     }
 
-    void mute_async() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ensure_worker_locked();
-            // Coalesce redundant consecutive mute commands.
-            if (queue_.empty() || queue_.back().kind != CommandKind::mute) {
-                queue_.push_back(Command{CommandKind::mute, 0});
-                in_flight_.store(true, std::memory_order_release);
-            }
-        }
-        cv_.notify_one();
-    }
+    void mute_async() { enqueue(Command::mute, {}); }
+    void restore_async(Ids recovered = {}) { enqueue(Command::restore, std::move(recovered)); }
 
-    void restore_async() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!worker_.joinable()) {
-                return;
-            }
-            if (queue_.empty() || queue_.back().kind != CommandKind::restore) {
-                queue_.push_back(Command{CommandKind::restore, 0});
-                in_flight_.store(true, std::memory_order_release);
-            }
-        }
-        cv_.notify_one();
-    }
-
-    int restore_sync(DWORD max_wait_ms = 1500) noexcept {
-        std::uint64_t target_seq = 0;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (!worker_.joinable()) {
-                return 0;
-            }
-            target_seq = ++next_seq_;
-            queue_.push_back(Command{CommandKind::restore, target_seq});
-            in_flight_.store(true, std::memory_order_release);
-            cv_.notify_one();
-            (void)done_cv_.wait_for(lock, std::chrono::milliseconds(max_wait_ms), [&] {
-                return completed_seq_ >= target_seq || !worker_running_;
-            });
-            return last_restore_failures_;
-        }
-    }
-
-    void stop_without_restore() noexcept {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!worker_.joinable()) {
-                has_saved_.store(false, std::memory_order_release);
-                in_flight_.store(false, std::memory_order_release);
-                saved_ids_snapshot_.clear();
-                return;
-            }
-            queue_.clear();
-            queue_.push_back(Command{CommandKind::stop, 0});
-        }
-        cv_.notify_one();
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        has_saved_.store(false, std::memory_order_release);
-        in_flight_.store(false, std::memory_order_release);
-        saved_ids_snapshot_.clear();
-    }
+    bool finish_pending(DWORD timeout_ms = 1500) noexcept { return stop(true, timeout_ms); }
+    void stop_without_restore() noexcept { (void)stop(false, 250); }
 
 private:
-    enum class CommandKind { mute, restore, stop };
-    struct Command {
-        CommandKind kind = CommandKind::stop;
-        std::uint64_t seq = 0;
-    };
-
-    void ensure_worker_locked() {
+    void enqueue(Command cmd, Ids recovered) {
+        auto& s = *state_;
+        std::lock_guard lock(s.mutex);
+        if (s.closing) return;
         if (!worker_.joinable()) {
-            worker_running_ = true;
-            worker_ = std::thread([this] { worker_loop(); });
+            if (cmd == Command::restore && recovered.empty()) return;
+            worker_ = std::thread([state = state_] { run(*state); });
+            s.running = true;
         }
+        for (auto& id : recovered)
+            if (std::ranges::find(s.recovered, id) == s.recovered.end()) s.recovered.push_back(std::move(id));
+        if (s.queue.empty() || s.queue.back() != cmd) s.queue.push_back(cmd);
+        s.busy = true;
+        s.wake.notify_one();
     }
 
-    void worker_loop() noexcept {
-        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-        const bool should_uninit = (com_hr == S_OK || com_hr == S_FALSE);
+    bool stop(bool drain, DWORD timeout_ms) noexcept {
+        if (!worker_.joinable()) return true;
+        auto& s = *state_;
+        std::unique_lock lock(s.mutex);
+        s.closing = true;
+        s.hwnd = nullptr;
+        if (!drain) s.queue.clear();
+        s.queue.push_back(Command::stop);
+        s.wake.notify_one();
+        const bool done = s.done.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                          [&] { return !s.running; });
+        lock.unlock();
+        // The thread owns its state and all COM objects. A stalled driver must not
+        // keep the UI alive or reference a destroyed application on a late return.
+        if (done) worker_.join();
+        else worker_.detach();
+        return done;
+    }
 
-        BossAudioController audio;
-        for (;;) {
-            Command cmd{};
-            HWND notify_hwnd = nullptr;
-            UINT notify_msg = 0;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] { return !queue_.empty(); });
-                cmd = queue_.front();
-                queue_.pop_front();
-                notify_hwnd = notify_hwnd_;
-                notify_msg = notify_msg_;
-            }
-
-            if (cmd.kind == CommandKind::stop) {
-                break;
-            }
-
-            const double t0 = qpc_now_ms();
-            int failures = 0;
-            if (cmd.kind == CommandKind::mute) {
-                failures = audio.mute();
-                const double dt = qpc_now_ms() - t0;
-                BossPerfLogger::instance().logf("AUDIO_MUTE_DONE dt=%.1fms saved=%zu fail=%d",
-                                                dt, audio.saved_count(), failures);
-            } else if (cmd.kind == CommandKind::restore) {
-                failures = audio.restore();
-                const double dt = qpc_now_ms() - t0;
-                BossPerfLogger::instance().logf("AUDIO_RESTORE_DONE dt=%.1fms remaining=%zu fail=%d",
-                                                dt, audio.saved_count(), failures);
-            }
-
-            auto ids = audio.saved_device_ids();
-            const bool saved_now = audio.has_saved();
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                saved_ids_snapshot_ = std::move(ids);
-                has_saved_.store(saved_now, std::memory_order_release);
-                if (cmd.kind == CommandKind::restore) {
-                    last_restore_failures_ = failures;
-                }
-                if (cmd.seq != 0 && cmd.seq > completed_seq_) {
-                    completed_seq_ = cmd.seq;
-                }
-                in_flight_.store(!queue_.empty(), std::memory_order_release);
-            }
-            done_cv_.notify_all();
-
-            if (notify_hwnd && notify_msg != 0 && IsWindow(notify_hwnd)) {
-                (void)PostMessageW(notify_hwnd, notify_msg,
-                                   static_cast<WPARAM>(cmd.kind == CommandKind::restore ? 1 : 0),
-                                   static_cast<LPARAM>(failures));
-            }
-        }
-
-        // Release COM endpoints on the MTA worker thread before CoUninitialize.
-        audio.reset();
-        if (should_uninit) {
-            CoUninitialize();
-        }
+    static void run(State& s) noexcept {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            worker_running_ = false;
-            in_flight_.store(false, std::memory_order_release);
+            Backend audio;
+            bool monitoring = false;
+            int previous_failures = 0;
+            for (;;) {
+                Command cmd = Command::mute;
+                Ids retry;
+                bool refresh = false;
+                {
+                    std::unique_lock lock(s.mutex);
+                    const auto ready = [&] { return !s.queue.empty(); };
+                    // The timed scan also handles Bluetooth profile changes without WM_DEVICECHANGE.
+                    if (monitoring) refresh = !s.wake.wait_for(lock, std::chrono::seconds(2), ready);
+                    else s.wake.wait(lock, ready);
+                    if (!refresh) {
+                        cmd = s.queue.front();
+                        s.queue.pop_front();
+                    }
+                    if (cmd == Command::stop) break;
+                    if (cmd == Command::restore) {
+                        s.restoring.swap(s.recovered);
+                        retry = s.restoring;
+                    }
+                    s.busy = true;
+                }
+                monitoring = cmd == Command::mute;
+                const double start = qpc_now_ms();
+                if (!monitoring && !retry.empty()) {
+                    // If both sources refer to one endpoint, let its live restore own it.
+                    const auto live = audio.saved_device_ids();
+                    std::erase_if(retry, [&](const auto& id) { return std::ranges::find(live, id) != live.end(); });
+                }
+                const auto progress = [&s](Ids ids) {
+                    std::lock_guard lock(s.mutex);
+                    s.saved = std::move(ids);
+                    if (!s.closing && s.hwnd && s.message)
+                        (void)PostMessageW(s.hwnd, s.message, 0, 0);
+                };
+                int failures = monitoring ? audio.mute(progress) : audio.restore();
+                if (!retry.empty()) failures += Backend::unmute_device_ids(retry);
+                auto ids = audio.saved_device_ids();
+                const double elapsed = qpc_now_ms() - start;
+                std::lock_guard lock(s.mutex);
+                const bool changed = ids != s.saved || previous_failures != failures;
+                previous_failures = failures;
+                s.saved = std::move(ids);
+                if (!monitoring) {
+                    s.restoring.clear();
+                    for (auto& id : retry)
+                        if (std::ranges::find(s.recovered, id) == s.recovered.end())
+                            s.recovered.push_back(std::move(id));
+                }
+                s.busy = !s.queue.empty();
+                if (s.closing || (refresh && !changed)) continue;
+                if (!refresh) BossPerfLogger::instance().logf(
+                    "AUDIO_%s_DONE dt=%.1fms saved=%zu fail=%d", monitoring ? "MUTE" : "RESTORE",
+                    elapsed, s.saved.size(), failures);
+                if (s.hwnd && s.message)
+                    (void)PostMessageW(s.hwnd, s.message, monitoring ? 0 : 1, static_cast<LPARAM>(failures));
+            }
         }
-        done_cv_.notify_all();
+        if (SUCCEEDED(hr)) CoUninitialize();
+        std::lock_guard lock(s.mutex);
+        s.running = false;
+        s.busy = false;
+        s.done.notify_all();
     }
-
-    mutable std::mutex mutex_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
-    std::deque<Command> queue_;
-    std::vector<std::wstring> saved_ids_snapshot_;
-    std::thread worker_;
-    HWND notify_hwnd_ = nullptr;
-    UINT notify_msg_ = 0;
-    std::uint64_t next_seq_ = 0;
-    std::uint64_t completed_seq_ = 0;
-    int last_restore_failures_ = 0;
-    bool worker_running_ = false;
-    std::atomic<bool> has_saved_{false};
-    std::atomic<bool> in_flight_{false};
 };
+
+using BossAsyncAudioController = AsyncAudioWorker<BossAudioController>;
 
 } // namespace bosskey::win

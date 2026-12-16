@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace bosskey::win {
@@ -92,18 +93,7 @@ namespace win_detail {
            cls == L"WorkerW";
 }
 
-[[nodiscard]] inline bool is_dwm_cloaked(HWND hwnd) noexcept {
-    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
-    static const DwmGetWindowAttributeFn fn = []() -> DwmGetWindowAttributeFn {
-        if (const HMODULE mod = LoadLibraryW(L"dwmapi.dll")) {
-            return std::bit_cast<DwmGetWindowAttributeFn>(GetProcAddress(mod, "DwmGetWindowAttribute"));
-        }
-        return nullptr;
-    }();
-    if (!fn) return false;
-    DWORD cloaked = 0;
-    return SUCCEEDED(fn(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0;
-}
+using cover_detail::is_dwm_cloaked;
 
 [[nodiscard]] inline bool client_fills_monitor(HWND hwnd) noexcept {
     RECT client{};
@@ -231,25 +221,32 @@ public:
         captured_.clear();
         uipi_blocked_count_ = 0;
         had_fullscreen_target_ = false;
-        target_hwnd_ = active_hwnd;
+        target_hwnd_ = nullptr;
         target_pid_ = 0;
-        if (active_hwnd && IsWindow(active_hwnd)) {
-            (void)GetWindowThreadProcessId(active_hwnd, &target_pid_);
-        }
+        target_created_ = 0;
+        if (!active_hwnd || !IsWindow(active_hwnd) || is_shell_window(active_hwnd) ||
+            cover_detail::is_shell_desktop_or_tray(active_hwnd)) return;
+        target_hwnd_ = active_hwnd;
+        (void)GetWindowThreadProcessId(active_hwnd, &target_pid_);
+        target_created_ = win_detail::get_process_creation_time(target_pid_);
     }
 
+    [[nodiscard]] bool target_matches() const noexcept {
+        return target_pid_ && target_created_ &&
+               win_detail::get_process_creation_time(target_pid_) == target_created_;
+    }
+
+    [[nodiscard]] std::uint64_t target_created() const noexcept { return target_created_; }
+
     void hide_active_process(HWND active_hwnd) {
-        if (!active_hwnd || !IsWindow(active_hwnd) || is_shell_window(active_hwnd)) {
+        if (!active_hwnd || active_hwnd != target_hwnd_ || !IsWindow(active_hwnd) || is_shell_window(active_hwnd)) {
             return;
         }
 
         DWORD pid = 0;
         (void)GetWindowThreadProcessId(active_hwnd, &pid);
-        if (!pid) {
-            hide_window(active_hwnd, true);
-            return;
-        }
-        if (pid == GetCurrentProcessId()) {
+        if (pid != target_pid_ || pid == GetCurrentProcessId() || !target_matches()) {
+            if (pid == target_pid_ && pid != GetCurrentProcessId()) ++uipi_blocked_count_;
             return;
         }
 
@@ -290,6 +287,11 @@ public:
             return false;
         }
 
+        const auto creation = win_detail::get_process_creation_time(pid);
+        if (!creation || (pid == target_pid_ && creation != target_created_)) {
+            ++uipi_blocked_count_;
+            return false;
+        }
         const int min_max = IsIconic(hwnd) ? -1 : (IsZoomed(hwnd) ? 1 : 0);
         // A fullscreen game can retain the display while a desktop cover is raised.
         // Request a minimize before hiding it and retain its original restore state.
@@ -307,7 +309,7 @@ public:
         if (hide_requested || minimize_requested) {
             captured_.insert(hwnd);
             entries_.push_back(HiddenEntry{
-                hwnd, pid, win_detail::get_process_creation_time(pid), min_max, false, 0
+                hwnd, pid, creation, min_max, false, 0
             });
             return true;
         }
@@ -319,7 +321,7 @@ public:
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
         DWORD wpid = 0;
         (void)GetWindowThreadProcessId(hwnd, &wpid);
-        if (wpid != target_pid_) return false;
+        if (wpid != target_pid_ || !target_matches()) return false;
         if (captured_.contains(hwnd)) {
             (void)ShowWindowAsync(hwnd, SW_HIDE);
             return false;
@@ -334,7 +336,7 @@ public:
                 (void)ShowWindowAsync(entry.hwnd, SW_HIDE);
             }
         }
-        if (target_pid_ != 0 && target_pid_ != GetCurrentProcessId()) {
+        if (target_pid_ != GetCurrentProcessId() && target_matches()) {
             struct PidCtx {
                 BossWindowManager* self = nullptr;
                 DWORD pid = 0;
@@ -354,7 +356,8 @@ public:
         return entries_.size() != before;
     }
 
-    HWND activate_cover_app(std::string_view cover_apps_raw, HWND anchor = nullptr) const {
+    HWND activate_cover_app(std::string_view cover_apps_raw, HWND anchor = nullptr,
+                            bool same_monitor = false) {
         const auto selectors = bosskey::boss_key::parse_cover_apps(
             bosskey::boss_key::trim_ascii(cover_apps_raw).empty()
                 ? bosskey::boss_key::kDefaultCoverApps
@@ -398,8 +401,17 @@ public:
         for (const auto& selector : selectors) {
             for (const auto& cand : visible) {
                 if (bosskey::boss_key::selector_matches_window(selector, cand.process, cand.cls, cand.title)) {
+                    if (same_monitor && anchor &&
+                        MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) !=
+                        MonitorFromWindow(cand.hwnd, MONITOR_DEFAULTTONEAREST)) continue;
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(cand.hwnd, &pid);
+                    const auto creation = win_detail::get_process_creation_time(pid);
+                    if (!creation || is_shell_window(cand.hwnd)) continue;
+                    const int prior = IsIconic(cand.hwnd) ? -1 : (IsZoomed(cand.hwnd) ? 1 : 0);
                     if (bosskey::win::activate_window_foreground(cand.hwnd, anchor, true) &&
                         ShowWindowAsync(cand.hwnd, SW_SHOWMAXIMIZED)) {
+                        cover_app_ = {cand.hwnd, pid, creation, prior};
                         return cand.hwnd;
                     }
                 }
@@ -412,7 +424,9 @@ public:
         HWND focus = nullptr;
         int count = 0;
         std::erase_if(entries_, [&](HiddenEntry& entry) {
-            if (!is_original_window(entry)) {
+            const auto identity = identify(entry);
+            if (identity == Identity::unknown) return false;
+            if (identity == Identity::replaced) {
                 captured_.erase(entry.hwnd);
                 return true;
             }
@@ -439,6 +453,12 @@ public:
     }
 
     int force_restore() noexcept {
+        // Leave a user's manual resize or minimize alone.
+        const auto work = std::exchange(cover_app_, {});
+        if (work.hwnd && work.min_max != 1 && is_original_window(work) &&
+            IsWindowVisible(work.hwnd) && IsZoomed(work.hwnd) && !IsIconic(work.hwnd)) {
+            (void)ShowWindowAsync(work.hwnd, work.min_max == -1 ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE);
+        }
         const int confirmed = confirm_restore(true);
         for (auto& entry : entries_) {
             if (!is_original_window(entry)) continue;
@@ -449,10 +469,12 @@ public:
         return confirmed;
     }
 
-    static bool restore_recovered_window(const HiddenEntry& entry) noexcept {
-        if (!entry.hwnd || !is_original_window(entry)) return false;
-        if (IsWindowVisible(entry.hwnd)) return false;
-        return ShowWindowAsync(entry.hwnd, restore_command_for(entry)) != FALSE;
+    // Recovered windows need the same asynchronous confirmation as live ones.
+    void adopt_for_restore(const HiddenEntry& entry) {
+        if (pending_window(entry) &&
+            captured_.insert(entry.hwnd).second) {
+            entries_.push_back(entry);
+        }
     }
 
     void clear() noexcept {
@@ -474,25 +496,31 @@ public:
     [[nodiscard]] bool all_captured_hidden() const noexcept {
         bool any_original = false;
         for (const auto& entry : entries_) {
-            if (!is_original_window(entry)) continue;
+            const auto identity = identify(entry);
+            if (identity == Identity::unknown) return false;
+            if (identity == Identity::replaced) continue;
             any_original = true;
             if (IsWindowVisible(entry.hwnd)) return false;
         }
         return any_original;
     }
 
-    [[nodiscard]] static bool is_original_window(const HiddenEntry& entry) noexcept {
+    enum class Identity { original, unknown, replaced };
+
+    [[nodiscard]] static Identity identify(const HiddenEntry& entry) noexcept {
         DWORD pid = 0;
-        if (GetWindowThreadProcessId(entry.hwnd, &pid) == 0 || pid != entry.pid) {
-            return false;
-        }
-        if (entry.process_creation_time != 0) {
-            const std::uint64_t ct = win_detail::get_process_creation_time(pid);
-            if (ct != 0 && ct != entry.process_creation_time) {
-                return false;
-            }
-        }
-        return true;
+        if (!GetWindowThreadProcessId(entry.hwnd, &pid) || pid != entry.pid) return Identity::replaced;
+        const auto ct = win_detail::get_process_creation_time(pid);
+        if (!ct || !entry.process_creation_time) return Identity::unknown;
+        return ct == entry.process_creation_time ? Identity::original : Identity::replaced;
+    }
+
+    [[nodiscard]] static bool is_original_window(const HiddenEntry& entry) noexcept {
+        return identify(entry) == Identity::original;
+    }
+
+    [[nodiscard]] static bool pending_window(const HiddenEntry& entry) noexcept {
+        return identify(entry) != Identity::replaced && !IsWindowVisible(entry.hwnd);
     }
 
 private:
@@ -540,6 +568,8 @@ private:
     bool had_fullscreen_target_ = false;
     HWND target_hwnd_ = nullptr;
     DWORD target_pid_ = 0;
+    std::uint64_t target_created_ = 0;
+    HiddenEntry cover_app_{};
 };
 
 class BossKeyController {
@@ -549,6 +579,7 @@ public:
         bool now_active = false;
         bool session_busy = false;
         bool cover_failed = false;
+        bool pause_failed = false;
         bool window_restore_pending = false;
         int audio_failures = 0;
         int freeze_failures = 0;
@@ -569,10 +600,20 @@ public:
     void set_config(bosskey::boss_key::BossKeyConfig cfg) { config_ = std::move(cfg); }
     [[nodiscard]] const bosskey::boss_key::BossKeyConfig& config() const noexcept { return config_; }
 
-    void set_recovery_path(std::filesystem::path path) { recovery_path_ = std::move(path); }
+    void set_recovery_path(std::filesystem::path path) {
+        recovery_path_ = std::move(path);
+        recovery_loaded_ = false;
+        preserve_original_ = false;
+    }
+
+    [[nodiscard]] bool recovery_error() const noexcept { return recovery_error_; }
 
     void set_audio_notify_window(HWND hwnd, UINT msg) noexcept {
         audio_.set_notify_window(hwnd, msg);
+    }
+
+    void on_device_change() {
+        if (active() && config_.mute_audio) audio_.mute_async();
     }
 
     void on_audio_operation_done() noexcept {
@@ -581,6 +622,12 @@ public:
     }
 
     [[nodiscard]] bool active() const noexcept { return guard_.active(); }
+    [[nodiscard]] bool capture_error() const noexcept {
+        return (cover_.is_active() && cover_.affinity_error()) || indicator_.affinity_error();
+    }
+    [[nodiscard]] bool display_error() const noexcept {
+        return active() && (cover_retry_ || (cover_.is_active() && cover_.display_error()));
+    }
     [[nodiscard]] bool cover_active() const noexcept { return cover_.is_active(); }
     [[nodiscard]] HWND primary_cover_hwnd() const noexcept { return cover_.primary_hwnd(); }
     [[nodiscard]] DWORD target_pid() const noexcept { return windows_.target_pid(); }
@@ -589,7 +636,8 @@ public:
         return freezer_.last_freeze_method();
     }
     [[nodiscard]] bool has_pending_recovery() const noexcept {
-        return !recovered_windows_.empty() || !recovered_audio_ids_.empty() || !recovered_frozen_.empty();
+        return !recovered_windows_.empty() || !recovered_audio_ids_.empty() || !recovered_frozen_.empty() ||
+               (!active() && (windows_.captured_count() != 0 || freezer_.has_frozen() || audio_.has_saved()));
     }
 
     [[nodiscard]] bool owns_window(HWND hwnd) const noexcept {
@@ -601,7 +649,7 @@ public:
     void prepare_cover(HINSTANCE instance, bool allow_capture) {
         if (config_.cover_mode == bosskey::boss_key::CoverMode::image_only ||
             config_.cover_mode == bosskey::boss_key::CoverMode::hybrid) {
-            (void)cover_.prepare(instance, bosskey::boss_key::path_from_utf8(config_.cover_image_path),
+            (void)cover_.prepare(instance, config_.image_path(),
                                  allow_capture, config_.cover_style, config_.live_scene);
         }
     }
@@ -639,7 +687,26 @@ public:
     void settle_active(HINSTANCE instance, bool allow_capture,
                        bool suppress_cover_raise = false, bool force_raise = true) {
         if (!guard_.active()) return;
+        if (hybrid_window_ && !cover_.is_active()) {
+            DWORD pid = 0;
+            if (!GetWindowThreadProcessId(hybrid_window_, &pid) || pid != hybrid_pid_ ||
+                !IsWindowVisible(hybrid_window_) || win_detail::is_dwm_cloaked(hybrid_window_) ||
+                (is_past_activation_settle() && (IsIconic(hybrid_window_) ||
+                    MonitorFromWindow(hybrid_window_, MONITOR_DEFAULTTONULL) != hybrid_monitor_))) {
+                hybrid_window_ = nullptr;
+                cover_retry_ = true;
+            }
+        }
+        if (cover_retry_) {
+            cover_retry_ = !cover_.show(instance, config_.image_path(), allow_capture,
+                                       config_.cover_style, config_.live_scene);
+        }
         bool recovery_dirty = windows_.enforce_hidden();
+        if (recovery_error_ && recovery_loaded_ && !preserve_original_ &&
+            GetTickCount64() - last_retry_ms_ >= 2000) {
+            last_retry_ms_ = GetTickCount64();
+            recovery_dirty = true;
+        }
         if (try_freeze_target(true)) {
             recovery_dirty = true;
         }
@@ -650,16 +717,14 @@ public:
             if (windows_.hide_if_target(fg)) {
                 sync_recovery_file();
             } else if (!cover_detail::is_shell_ui_window(fg)) {
-                (void)try_authorize_foreground(fg);
+                (void)try_authorize_foreground(fg, false);
             }
         }
         if (cover_.is_active()) {
             cover_.ensure_monitor_geometry(instance);
             if (!suppress_cover_raise) {
-                cover_.sync_zorder_for_allowed(allowed_pids_, force_raise);
-                if (force_raise) {
-                    ensure_live_cover_keyboard_focus();
-                }
+                cover_.sync_zorder_for_allowed(allowed_pids_, GetForegroundWindow());
+                ensure_live_cover_keyboard_focus(force_raise && !is_past_activation_settle());
                 if (indicator_.visible()) {
                     indicator_.show(instance, allow_capture);
                 }
@@ -687,7 +752,7 @@ public:
             sync_recovery_file();
         }
         if (cover_.is_active() && !suppress_cover_raise) {
-            cover_.sync_zorder_for_allowed(allowed_pids_, true);
+            cover_.sync_zorder_for_allowed(allowed_pids_, GetForegroundWindow());
             if (indicator_.visible()) {
                 indicator_.show(instance, allow_capture);
             }
@@ -700,7 +765,7 @@ public:
         if (hwnd && windows_.hide_if_target(hwnd)) {
             sync_recovery_file();
             if (cover_.is_active() && !suppress_cover_raise) {
-                cover_.sync_zorder_for_allowed(allowed_pids_, true);
+                cover_.sync_zorder_for_allowed(allowed_pids_, GetForegroundWindow());
                 if (indicator_.visible()) {
                     indicator_.show(instance, allow_capture);
                 }
@@ -710,7 +775,7 @@ public:
         if (hwnd && cover_detail::is_shell_ui_window(hwnd)) {
             note_shell_interaction();
             if (cover_.is_active() && !suppress_cover_raise) {
-                cover_.sync_zorder_for_allowed(allowed_pids_, false);
+                cover_.sync_zorder_for_allowed(allowed_pids_, GetForegroundWindow());
             }
             return;
         }
@@ -718,10 +783,8 @@ public:
             (void)try_authorize_foreground(hwnd);
         }
         if (cover_.is_active() && !suppress_cover_raise) {
-            cover_.sync_zorder_for_allowed(allowed_pids_, false);
-            if (!is_past_activation_settle()) {
-                ensure_live_cover_keyboard_focus(hwnd);
-            }
+            cover_.sync_zorder_for_allowed(allowed_pids_, hwnd);
+            ensure_live_cover_keyboard_focus(!is_past_activation_settle());
             if (indicator_.visible()) {
                 indicator_.show(instance, allow_capture);
             }
@@ -736,7 +799,7 @@ public:
             return;
         }
         if (try_authorize_foreground(hwnd) && cover_.is_active() && !suppress_cover_raise) {
-            cover_.sync_zorder_for_allowed(allowed_pids_, false);
+            cover_.sync_zorder_for_allowed(allowed_pids_, hwnd);
             if (indicator_.visible()) {
                 indicator_.show(instance, allow_capture);
             }
@@ -745,8 +808,8 @@ public:
 
     bool settle_restore(bool accept_any_visible = false) noexcept {
         (void)windows_.confirm_restore(accept_any_visible);
-        release_session();
         sync_recovery_file();
+        release_session();
         return windows_.captured_count() != 0;
     }
 
@@ -754,91 +817,89 @@ public:
     // automatically revealing any hidden windows or unmuting audio until the user asks.
     RecoveryResult load_pending_recovery() {
         RecoveryResult result;
-        recovered_windows_.clear();
-        recovered_audio_ids_.clear();
-        recovered_frozen_.clear();
-        if (recovery_path_.empty()) return result;
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(recovery_path_, ec)) return result;
-
+        if (recovery_path_.empty() || recovery_loaded_) {
+            result.had_state = has_pending_recovery();
+            return result;
+        }
+        const bool already_owned = static_cast<bool>(session_);
         if (!acquire_session()) {
-            result.had_state = true;
             result.session_busy = true;
             return result;
         }
 
-        bosskey::IniDocument doc;
-        if (doc.load(recovery_path_)) {
-            const int win_count = std::clamp(doc.get_int("Windows", "Count", 0), 0, 256);
-            for (int i = 0; i < win_count; ++i) {
-                const std::string raw = doc.get_string("Windows", "W" + std::to_string(i), "");
-                BossWindowManager::HiddenEntry entry;
-                if (parse_recovery_window(raw, entry) &&
-                    BossWindowManager::is_original_window(entry) &&
-                    !IsWindowVisible(entry.hwnd)) {
-                    recovered_windows_.push_back(entry);
-                }
-            }
-
-            const int audio_count = std::clamp(doc.get_int("Audio", "Count", 0), 0, 256);
-            for (int i = 0; i < audio_count; ++i) {
-                const std::string raw = doc.get_string("Audio", "A" + std::to_string(i), "");
-                if (!raw.empty()) {
-                    recovered_audio_ids_.push_back(bosskey::win::to_wide(raw));
-                }
-            }
-
-            const int frozen_count = std::clamp(doc.get_int("Frozen", "Count", 0), 0, 64);
-            for (int i = 0; i < frozen_count; ++i) {
-                const std::string raw = doc.get_string("Frozen", "P" + std::to_string(i), "");
-                BossProcessFreezer::FrozenProcess entry;
-                if (parse_recovery_frozen(raw, entry) &&
-                    BossProcessFreezer::is_original_alive_process(entry)) {
-                    recovered_frozen_.push_back(entry);
-                }
-            }
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(recovery_path_, ec);
+        if (ec || !exists) {
+            recovery_error_ = static_cast<bool>(ec);
+            recovery_loaded_ = !ec;
+            if (!already_owned) release_session();
+            return result;
         }
 
-        result.had_state = !recovered_windows_.empty() || !recovered_audio_ids_.empty() || !recovered_frozen_.empty();
+        bosskey::IniDocument doc;
+        bool valid = doc.load(recovery_path_) && !doc.sections().empty();
+        // Iterate actual keys, not a fixed-size prefix or an untrusted Count.
+        auto inspect = [&](const char* name, char prefix, auto accept) {
+            const auto section = doc.sections().find(name);
+            if (section == doc.sections().end()) return;
+            const int count = doc.get_int(name, "Count", -1);
+            int found = 0;
+            for (const auto& [key, value] : section->second) {
+                if (key == "Count") continue;
+                if (key.size() < 2 || key.front() != prefix) {
+                    valid = false;
+                    continue;
+                }
+                int index = -1;
+                const auto end = key.data() + key.size();
+                const auto parsed = std::from_chars(key.data() + 1, end, index);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || index < 0 ||
+                    index >= count || !accept(value)) {
+                    valid = false;
+                    continue;
+                }
+                ++found;
+            }
+            if (found != count) valid = false;
+        };
+        inspect("Windows", 'W', [&](const std::string& raw) {
+            BossWindowManager::HiddenEntry entry;
+            if (!parse_recovery_window(raw, entry) || !entry.process_creation_time) return false;
+            if (BossWindowManager::pending_window(entry))
+                recovered_windows_.push_back(entry);
+            return true;
+        });
+        inspect("Audio", 'A', [&](const std::string& raw) {
+            auto id = bosskey::win::to_wide(raw);
+            if (id.empty() || to_utf8(id) != raw) return false;
+            if (std::ranges::find(recovered_audio_ids_, id) == recovered_audio_ids_.end())
+                recovered_audio_ids_.push_back(std::move(id));
+            return true;
+        });
+        inspect("Frozen", 'P', [&](const std::string& raw) {
+            BossProcessFreezer::FrozenProcess entry;
+            if (!parse_recovery_frozen(raw, entry) || !entry.process_creation_time) return false;
+            if (BossProcessFreezer::may_still_exist(entry) &&
+                std::ranges::none_of(recovered_frozen_, [&](const auto& f) { return f.pid == entry.pid; }))
+                recovered_frozen_.push_back(entry);
+            return true;
+        });
+        if (!doc.has_key("Windows", "Count") && !doc.has_key("Audio", "Count") &&
+            !doc.has_key("Frozen", "Count")) valid = false;
+        preserve_original_ = !valid;
+        recovery_error_ = !valid;
+        recovery_loaded_ = true;
+        result.had_state = has_pending_recovery();
         result.restored_windows = static_cast<int>(recovered_windows_.size());
         result.audio_restored_attempted = static_cast<int>(recovered_audio_ids_.size());
         result.frozen_restored_attempted = static_cast<int>(recovered_frozen_.size());
-        if (!result.had_state) {
-            std::filesystem::remove(recovery_path_, ec);
-        }
-        release_session();
-        return result;
-    }
-
-    RecoveryResult restore_pending_recovery() {
-        RecoveryResult result;
-        if (!has_pending_recovery()) {
-            (void)load_pending_recovery();
-            if (!has_pending_recovery()) return result;
-        }
-        result.had_state = true;
-        if (!recovered_frozen_.empty()) {
-            result.frozen_restored_attempted = static_cast<int>(recovered_frozen_.size());
-            result.freeze_failures = BossProcessFreezer::resume_recovered(recovered_frozen_);
-            recovered_frozen_.clear();
-        }
-        for (const auto& entry : recovered_windows_) {
-            if (BossWindowManager::restore_recovered_window(entry)) {
-                ++result.restored_windows;
-            }
-        }
-        recovered_windows_.clear();
-        if (!recovered_audio_ids_.empty()) {
-            result.audio_restored_attempted = static_cast<int>(recovered_audio_ids_.size());
-            result.audio_failures = BossAudioController::unmute_device_ids(recovered_audio_ids_);
-            recovered_audio_ids_.clear();
-        }
-        sync_recovery_file();
+        if (!result.had_state && valid) clear_recovery_file();
+        if (!already_owned) release_session();
         return result;
     }
 
     TransitionResult toggle(HINSTANCE instance, bool allow_capture, bool force = false,
-                            HWND target_override = nullptr) {
+                            HWND target_override = nullptr, bool allow_pause = true) {
         TransitionResult result;
         if (!guard_.try_begin_toggle(GetTickCount64(), force)) {
             result.now_active = guard_.active();
@@ -854,6 +915,7 @@ public:
             result.session_busy = true;
             return result;
         }
+        if (!guard_.active() && !recovery_loaded_) (void)load_pending_recovery();
         result.toggled = true;
         if (guard_.active()) {
             const auto deact = deactivate_unlocked(false);
@@ -862,11 +924,12 @@ public:
             result.freeze_failures = deact.freeze_failures;
             result.window_restore_pending = deact.window_restore_pending;
         } else {
-            const auto act = activate_unlocked(instance, allow_capture, target_override);
+            const auto act = activate_unlocked(instance, allow_capture, target_override, allow_pause);
             result.now_active = true;
             result.audio_failures = act.audio_failures;
             result.uipi_blocked = act.uipi_blocked;
             result.cover_failed = act.cover_failed;
+            result.pause_failed = act.pause_failed;
         }
         return result;
     }
@@ -890,17 +953,19 @@ public:
         freezer_.cancel_drain_probe();
         indicator_.hide();
         cover_.destroy();
+        if (!recovery_loaded_) (void)load_pending_recovery();
         result.freeze_failures = freezer_.resume_all();
-        const auto rec = restore_pending_recovery();
-        result.restored_count = windows_.force_restore() + rec.restored_windows;
+        result.freeze_failures += BossProcessFreezer::resume_recovered(recovered_frozen_);
+        for (const auto& entry : recovered_windows_) windows_.adopt_for_restore(entry);
+        recovered_windows_.clear();
+        result.restored_count = windows_.force_restore();
         result.window_restore_pending = windows_.captured_count() != 0;
-        result.audio_failures = audio_.restore_sync() + rec.audio_failures;
-        result.freeze_failures += rec.freeze_failures;
+        audio_.restore_async(std::exchange(recovered_audio_ids_, {}));
         (void)media_.restore_media();
         reset_allowed_apps();
         guard_.reset_state(false);
-        release_session();
         sync_recovery_file();
+        release_session();
         result.toggled = true;
         result.now_active = false;
         return result;
@@ -910,16 +975,13 @@ public:
     // windows, never drops covers, never resumes paused media or unmutes active games.
     void shutdown_for_endsession() noexcept {
         pending_freeze_ = false;
-        if (guard_.active() || audio_.has_saved() || freezer_.has_frozen() ||
-            !recovered_audio_ids_.empty() || !recovered_frozen_.empty()) {
-            persist_endsession_recovery();
-        } else {
-            clear_recovery_file();
-        }
+        // Cancel queued restores before snapshotting. Keep window identities too,
+        // in case Windows aborts sign-out after other applications have started exiting.
+        audio_.stop_without_restore();
         media_.reset();
+        if (session_ || has_pending_recovery()) sync_recovery_file();
         freezer_.thaw_job_entries();
         freezer_.reset();
-        audio_.stop_without_restore();
         session_.reset();
     }
 
@@ -933,18 +995,24 @@ public:
             (void)freezer_.resume_all();
             (void)windows_.force_restore();
             if (audio_.has_saved() && acquire_session()) {
-                (void)audio_.restore_sync();
+                audio_.restore_async();
             }
         }
-        (void)windows_.confirm_restore(true);
+        // A queued show is not confirmation. Keep unconfirmed entries across exit.
+        const auto start = GetTickCount64();
+        while (windows_.captured_count() != 0) {
+            (void)windows_.confirm_restore(true);
+            if (!windows_.captured_count() || GetTickCount64() - start >= 350) break;
+            Sleep(10);
+        }
         indicator_.destroy();
         cover_.destroy();
         media_.drain_and_stop();
+        audio_.finish_pending();
+        if (session_) sync_recovery_file();
+        freezer_.thaw_job_entries();
         freezer_.reset();
         audio_.stop_without_restore();
-        if (!has_pending_recovery()) {
-            clear_recovery_file();
-        }
         session_.reset();
     }
 
@@ -962,34 +1030,38 @@ private:
     }
 
     void release_session() noexcept {
-        if (!audio_.has_saved() && !freezer_.has_frozen() && windows_.captured_count() == 0) session_.reset();
+        if (!active() && !audio_.has_saved() && !freezer_.has_frozen() &&
+            windows_.captured_count() == 0) session_.reset();
     }
 
-    void ensure_live_cover_keyboard_focus(HWND anchor_hint = nullptr) noexcept {
-        if (!guard_.active() || !cover_.is_active() || !cover_.is_live()) {
-            return;
-        }
-        if (!allowed_pids_.empty() || last_shell_interaction_tick_ != 0) {
-            return;
-        }
-        const HWND primary_cover = cover_.primary_hwnd();
-        if (!primary_cover || !IsWindow(primary_cover) || !IsWindowVisible(primary_cover)) {
-            return;
-        }
+    void ensure_live_cover_keyboard_focus(bool initial_activation) noexcept {
+        if (!guard_.active() || !cover_.is_active() || !cover_.is_live()) return;
         const HWND fg = GetForegroundWindow();
-        if (fg == primary_cover) {
-            if (GetFocus() != primary_cover) {
-                SetFocus(primary_cover);
+        if (cover_.owns(fg)) {
+            if (GetFocus() != fg) SetFocus(fg);
+            return;
+        }
+        if (cover_.has_yielded_window()) return;
+        const HWND primary = cover_.primary_hwnd();
+        if (!primary || !IsWindowVisible(primary)) return;
+
+        // Remembered process permissions outlive the actual foreground window.
+        // Only recover focus from an empty desktop, a minimized window or the
+        // taskbar. Do not interrupt a work app, Start, Alt+Tab or a settings dialog.
+        const bool returning = cover_.focus_return_pending();
+        if (!initial_activation && !returning) return;
+        if (fg && IsWindowVisible(fg) && !IsIconic(fg)) {
+            if (cover_detail::is_shell_ui_window(fg)) {
+                if (!returning || !cover_detail::is_taskbar_window(fg) ||
+                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) return;
+            } else if (!is_shell_window(fg) && (!initial_activation ||
+                       !allowed_pids_.empty() || last_shell_interaction_tick_ != 0)) {
+                return;
             }
-            return;
         }
-        if (fg && cover_detail::is_shell_ui_window(fg)) {
-            return;
-        }
-        (void)bosskey::win::activate_window_foreground(primary_cover, anchor_hint ? anchor_hint : fg, false);
-        if (GetForegroundWindow() == primary_cover) {
-            SetFocus(primary_cover);
-        }
+        if (GetForegroundWindow() != fg) return;
+        (void)bosskey::win::activate_window_foreground(primary, fg, false);
+        if (GetForegroundWindow() == primary) SetFocus(primary);
     }
 
     bool try_freeze_target(bool allow_freeze) {
@@ -1003,6 +1075,11 @@ private:
             return false;
         }
         if (!allow_freeze) {
+            return false;
+        }
+        if (!windows_.target_matches() || recovery_error_) {
+            pending_freeze_ = false;
+            freezer_.cancel_drain_probe();
             return false;
         }
         if (!windows_.all_captured_hidden()) {
@@ -1041,7 +1118,15 @@ private:
         pending_freeze_ = false;
         freezer_.cancel_drain_probe();
         const double t_susp0 = qpc_now_ms();
-        const auto status = freezer_.suspend_process(pid, config_.cover_app);
+        bool recorded = false;
+        const auto before_nt = [this, &recorded](BossProcessFreezer::FrozenProcess entry) {
+            if (recovery_path_.empty() || !recovery_loaded_) return false;
+            sync_recovery_file(&entry);
+            recorded = !recovery_error_;
+            return recorded;
+        };
+        const auto status = freezer_.suspend_process(pid, config_.cover_app, true,
+                                                     windows_.target_created(), before_nt);
         const double susp_ms = qpc_now_ms() - t_susp0;
         const char* method_str =
             freezer_.last_freeze_method() == BossProcessFreezer::FreezeMethod::job_freeze
@@ -1052,7 +1137,13 @@ private:
         BossPerfLogger::instance().logf("FREEZE_DONE pid=%lu status=%d method=%s call=%.2fms",
                                         static_cast<unsigned long>(pid),
                                         static_cast<int>(status), method_str, susp_ms);
-        return status == BossProcessFreezer::SuspendStatus::suspended;
+        // On failure discard a prepared journal record. On success the saved
+        // process is already on disk, including if the application exits now.
+        if (status != BossProcessFreezer::SuspendStatus::suspended) {
+            if (recorded) sync_recovery_file();
+            return false;
+        }
+        return !recorded;
     }
 
     [[nodiscard]] bool should_send_escape_pause(HWND active_hwnd) const {
@@ -1064,15 +1155,21 @@ private:
         }
         DWORD pid = 0;
         (void)GetWindowThreadProcessId(active_hwnd, &pid);
-        if (!pid || pid == GetCurrentProcessId()) {
+        if (!pid || pid == GetCurrentProcessId() || pid != windows_.target_pid() || !windows_.target_matches()) {
             return false;
         }
         const std::string proc_name = win_detail::get_process_filename(pid);
-        return bosskey::boss_key::can_freeze_process(proc_name, config_.cover_app);
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetForegroundWindow() != active_hwnd || !GetGUIThreadInfo(0, &info) ||
+            info.hwndActive != active_hwnd || (info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE))) return false;
+        const auto focused = info.hwndFocus ? info.hwndFocus : active_hwnd;
+        return bosskey::boss_key::can_send_game_escape(proc_name, config_.cover_app,
+            to_utf8(win_detail::get_window_class(focused)));
     }
 
     TransitionResult activate_unlocked(HINSTANCE instance, bool allow_capture,
-                                       HWND target_override = nullptr) {
+                                       HWND target_override, bool allow_pause) {
         TransitionResult res;
         auto& perf = BossPerfLogger::instance();
         perf.mark_activation_start();
@@ -1096,9 +1193,9 @@ private:
         // In soft-pause (Esc) mode, send clean Escape BEFORE showing the topmost cover or
         // moving focus so DirectInput / RawInput / exclusive fullscreen games receive it cleanly.
         double esc_ms = 0.0;
-        if (should_send_escape_pause(active_hwnd)) {
+        if (allow_pause && should_send_escape_pause(active_hwnd)) {
             const double t0 = qpc_now_ms();
-            send_clean_escape_scancode();
+            res.pause_failed = !send_clean_escape_scancode(active_hwnd);
             esc_ms = qpc_now_ms() - t0;
         }
 
@@ -1106,14 +1203,22 @@ private:
         bool covered = false;
         if (config_.cover_mode == bosskey::boss_key::CoverMode::app_only ||
             config_.cover_mode == bosskey::boss_key::CoverMode::hybrid) {
-            covered = windows_.activate_cover_app(config_.cover_app, active_hwnd) != nullptr;
+            const HWND app = windows_.activate_cover_app(config_.cover_app, active_hwnd,
+                config_.cover_mode == bosskey::boss_key::CoverMode::hybrid);
+            covered = app != nullptr;
+            if (covered && config_.cover_mode == bosskey::boss_key::CoverMode::hybrid) {
+                hybrid_window_ = app;
+                hybrid_monitor_ = MonitorFromWindow(active_hwnd, MONITOR_DEFAULTTONEAREST);
+                if (!hybrid_monitor_) hybrid_monitor_ = MonitorFromWindow(app, MONITOR_DEFAULTTONEAREST);
+                (void)GetWindowThreadProcessId(app, &hybrid_pid_);
+            }
         }
 
         double fg_ms = 0.0;
         if (!covered &&
             (config_.cover_mode == bosskey::boss_key::CoverMode::image_only ||
              config_.cover_mode == bosskey::boss_key::CoverMode::hybrid)) {
-            covered = cover_.show(instance, bosskey::boss_key::path_from_utf8(config_.cover_image_path),
+            covered = cover_.show(instance, config_.image_path(),
                                   allow_capture, config_.cover_style, config_.live_scene);
             const double t_fg0 = qpc_now_ms();
             if (const HWND primary_cover = cover_.primary_hwnd()) {
@@ -1126,6 +1231,8 @@ private:
             fg_ms = qpc_now_ms() - t_fg0;
         }
         const double cov_ms = qpc_now_ms() - t_cov0;
+        cover_retry_ = !covered && (config_.cover_mode == bosskey::boss_key::CoverMode::image_only ||
+                                    config_.cover_mode == bosskey::boss_key::CoverMode::hybrid);
         res.cover_failed = !covered && config_.cover_mode != bosskey::boss_key::CoverMode::disabled;
 
         // Release any game cursor confinement so mouse input on the cover is never trapped.
@@ -1154,7 +1261,7 @@ private:
         const double ind_ms = qpc_now_ms() - t_ind0;
 
         // Priority 4: Optional hard pause (start background WM_NULL drain probe, freeze after grace).
-        pending_freeze_ = config_.freeze_process() &&
+        pending_freeze_ = allow_pause && config_.freeze_process() &&
             windows_.captured_count() != 0 &&
             windows_.target_pid() != 0;
         if (pending_freeze_) {
@@ -1179,7 +1286,7 @@ private:
         return res;
     }
 
-    TransitionResult deactivate_unlocked(bool is_exiting) {
+    TransitionResult deactivate_unlocked(bool /*is_exiting*/) {
         TransitionResult res;
         const double t0 = qpc_now_ms();
         pending_freeze_ = false;
@@ -1191,57 +1298,22 @@ private:
         const double resume_ms = qpc_now_ms() - t_res0;
         (void)windows_.force_restore();
         res.window_restore_pending = windows_.captured_count() != 0;
-        if (is_exiting) {
-            res.audio_failures = audio_.restore_sync();
-        } else {
-            audio_.restore_async();
-        }
+        audio_.restore_async();
         (void)media_.restore_media();
         reset_allowed_apps();
         guard_.end_toggle(false, GetTickCount64());
-        release_session();
         sync_recovery_file();
+        release_session();
         BossPerfLogger::instance().logf("DEACTIVATE resume=%.2fms total=%.1fms",
                                         resume_ms, qpc_now_ms() - t0);
         res.now_active = false;
         return res;
     }
 
-    void persist_endsession_recovery() noexcept {
-        if (recovery_path_.empty()) return;
-        try {
-            std::vector<std::wstring> audio_ids = audio_.saved_device_ids();
-            for (const auto& id : recovered_audio_ids_) {
-                if (std::ranges::find(audio_ids, id) == audio_ids.end()) {
-                    audio_ids.push_back(id);
-                }
-            }
-            std::vector<BossProcessFreezer::FrozenProcess> frozen = collect_recovery_frozen();
-            if (audio_ids.empty() && frozen.empty()) {
-                clear_recovery_file();
-                return;
-            }
-            bosskey::IniDocument doc;
-            doc.set_int("Windows", "Count", 0);
-            doc.set_int("Audio", "Count", static_cast<int>(audio_ids.size()));
-            for (std::size_t i = 0; i < audio_ids.size(); ++i) {
-                doc.set_string("Audio", "A" + std::to_string(i), bosskey::win::to_utf8(audio_ids[i]));
-            }
-            doc.set_int("Frozen", "Count", static_cast<int>(frozen.size()));
-            for (std::size_t i = 0; i < frozen.size(); ++i) {
-                doc.set_string("Frozen", "P" + std::to_string(i),
-                               std::to_string(frozen[i].pid) + "," +
-                               std::to_string(frozen[i].process_creation_time));
-            }
-            (void)doc.save(recovery_path_);
-        } catch (...) {
-        }
-    }
-
     [[nodiscard]] std::vector<BossProcessFreezer::FrozenProcess> collect_recovery_frozen() const {
         std::vector<BossProcessFreezer::FrozenProcess> frozen = freezer_.saved_processes();
         for (const auto& entry : recovered_frozen_) {
-            if (!BossProcessFreezer::is_original_alive_process(entry)) continue;
+            if (!BossProcessFreezer::may_still_exist(entry)) continue;
             const bool exists = std::ranges::any_of(frozen, [&](const auto& existing) {
                 return existing.pid == entry.pid;
             });
@@ -1252,12 +1324,12 @@ private:
         return frozen;
     }
 
-    void sync_recovery_file() noexcept {
+    void sync_recovery_file(const BossProcessFreezer::FrozenProcess* preparing = nullptr) noexcept {
         if (recovery_path_.empty()) return;
         try {
             std::vector<BossWindowManager::HiddenEntry> hidden = windows_.entries();
             for (const auto& entry : recovered_windows_) {
-                if (BossWindowManager::is_original_window(entry) && !IsWindowVisible(entry.hwnd)) {
+                if (BossWindowManager::pending_window(entry)) {
                     hidden.push_back(entry);
                 }
             }
@@ -1268,6 +1340,7 @@ private:
                 }
             }
             std::vector<BossProcessFreezer::FrozenProcess> frozen = collect_recovery_frozen();
+            if (preparing) frozen.push_back(*preparing);
             if (hidden.empty() && audio_ids.empty() && frozen.empty()) {
                 clear_recovery_file();
                 return;
@@ -1293,16 +1366,36 @@ private:
                                std::to_string(frozen[i].pid) + "," +
                                std::to_string(frozen[i].process_creation_time));
             }
-            (void)doc.save(recovery_path_);
+            save_recovery(doc);
         } catch (...) {
+            recovery_error_ = true;
             // Recovery persistence is best-effort and must never interrupt panic activation.
         }
     }
 
+    void save_recovery(const bosskey::IniDocument& doc) {
+        if (!recovery_loaded_) {
+            recovery_error_ = true;
+            return;
+        }
+        if (preserve_original_) {
+            auto backup = recovery_path_;
+            backup += L".damaged-" + std::to_wstring(win_detail::current_system_filetime());
+            std::error_code ec;
+            if (!std::filesystem::copy_file(recovery_path_, backup, ec)) {
+                recovery_error_ = true;
+                return;
+            }
+            preserve_original_ = false;
+        }
+        recovery_error_ = !doc.save(recovery_path_);
+    }
+
     void clear_recovery_file() noexcept {
-        if (recovery_path_.empty()) return;
+        if (recovery_path_.empty() || !recovery_loaded_ || preserve_original_) return;
         std::error_code ec;
         std::filesystem::remove(recovery_path_, ec);
+        recovery_error_ = static_cast<bool>(ec);
     }
 
     [[nodiscard]] static bool parse_recovery_window(std::string_view raw,
@@ -1337,7 +1430,7 @@ private:
             !parse_num(next_part(rest), ct_val)) {
             return false;
         }
-        if (hwnd_val == 0 || pid_val == 0) return false;
+        if (!rest.empty() || hwnd_val == 0 || pid_val == 0) return false;
         out.hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(hwnd_val));
         out.pid = static_cast<DWORD>(pid_val);
         out.min_max = std::clamp(min_max_val, -1, 1);
@@ -1370,12 +1463,15 @@ private:
 
     void reset_allowed_apps() noexcept {
         allowed_pids_.clear();
+        hybrid_window_ = nullptr;
+        hybrid_pid_ = 0;
+        hybrid_monitor_ = nullptr;
+        cover_retry_ = false;
         last_shell_interaction_tick_ = 0;
         activation_tick_ = 0;
-        activation_filetime_ = 0;
     }
 
-    bool try_authorize_foreground(HWND hwnd) {
+    bool try_authorize_foreground(HWND hwnd, bool focus_event = true) {
         if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
         if (owns_window(hwnd) || is_shell_window(hwnd) || cover_detail::is_shell_ui_window(hwnd)) {
             return false;
@@ -1390,34 +1486,35 @@ private:
 
         const ULONGLONG now = GetTickCount64();
         constexpr ULONGLONG kShellLaunchWindowMs = 5000;
-        constexpr ULONGLONG kPostActivationSettleMs = 400;
-
-        if (last_shell_interaction_tick_ != 0 && now >= last_shell_interaction_tick_ &&
-            (now - last_shell_interaction_tick_) <= kShellLaunchWindowMs) {
+        const bool shell_action = last_shell_interaction_tick_ != 0 && now >= last_shell_interaction_tick_ &&
+            now - last_shell_interaction_tick_ <= kShellLaunchWindowMs;
+        // Ignore incidental focus transfers during minimize. Later foreground and
+        // restore events also cover shortcuts and windows of already running apps.
+        // Polling alone must not authorize the pre-existing background window.
+        const bool settled = now >= activation_tick_ && now - activation_tick_ >= 400;
+        if (shell_action || (settled && (focus_event ||
+                win_detail::get_process_creation_time(pid) >= activation_filetime_))) {
             last_shell_interaction_tick_ = 0;
             allowed_pids_.insert(pid);
             return true;
-        }
-
-        if (IsIconic(hwnd)) return false;
-
-        if (activation_filetime_ != 0 && now >= activation_tick_ &&
-            (now - activation_tick_) >= kPostActivationSettleMs) {
-            const std::uint64_t created = win_detail::get_process_creation_time(pid);
-            if (created != 0 && created >= activation_filetime_) {
-                allowed_pids_.insert(pid);
-                return true;
-            }
         }
         return false;
     }
 
     std::unique_ptr<void, decltype(&CloseHandle)> session_{nullptr, &CloseHandle};
     std::filesystem::path recovery_path_;
+    bool recovery_loaded_ = false;
+    bool preserve_original_ = false;
+    bool recovery_error_ = false;
+    ULONGLONG last_retry_ms_ = 0;
     std::vector<BossWindowManager::HiddenEntry> recovered_windows_;
     std::vector<std::wstring> recovered_audio_ids_;
     std::vector<BossProcessFreezer::FrozenProcess> recovered_frozen_;
     std::unordered_set<DWORD> allowed_pids_;
+    HWND hybrid_window_ = nullptr;
+    HMONITOR hybrid_monitor_ = nullptr;
+    bool cover_retry_ = false;
+    DWORD hybrid_pid_ = 0;
     bool fullscreen_transition_ = false;
     HWND notified_cover_ = nullptr;
     ULONGLONG activation_tick_ = 0;

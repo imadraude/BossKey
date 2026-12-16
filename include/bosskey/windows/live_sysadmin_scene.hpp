@@ -351,7 +351,7 @@ public:
     void resize(int phys_w, int phys_h) noexcept;
 
     bool tick(float dt_sec);
-    void paint();
+    bool paint();
     [[nodiscard]] bool needs_smooth_animation() const noexcept {
         if (pulse_.ttl > 0.0f || live_op_.active || action_banner_ttl_ > 0.0f || !pending_report_.empty()) {
             return true;

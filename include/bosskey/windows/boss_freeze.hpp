@@ -18,6 +18,7 @@
 #include <bit>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -118,7 +119,8 @@ struct NtdllFreezeApi {
 // while releasing any physically held hotkey modifiers (Ctrl/Alt/Shift) so the game
 // receives plain Esc instead of Ctrl+Alt+Esc or Alt+Esc.
 // Raw Input ignores injected events (hDevice == nullptr), and BossHotkeys ignores LLKHF_INJECTED.
-inline void send_clean_escape_scancode() noexcept {
+inline bool send_clean_escape_scancode(HWND target) noexcept {
+    if (!target || GetForegroundWindow() != target) return false;
     std::vector<INPUT> release_mods;
     release_mods.reserve(6);
 
@@ -139,7 +141,8 @@ inline void send_clean_escape_scancode() noexcept {
     if ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0)   add_scancode(release_mods, 0x36, true, false);
 
     if (!release_mods.empty()) {
-        (void)SendInput(static_cast<UINT>(release_mods.size()), release_mods.data(), sizeof(INPUT));
+        const UINT count = static_cast<UINT>(release_mods.size());
+        if (SendInput(count, release_mods.data(), sizeof(INPUT)) != count) return false;
         // Give the game 1 tick to observe clean modifiers before pressing Escape.
         Sleep(12);
     }
@@ -149,7 +152,7 @@ inline void send_clean_escape_scancode() noexcept {
     esc_down.type = INPUT_KEYBOARD;
     esc_down.ki.wScan = 0x01;
     esc_down.ki.dwFlags = KEYEVENTF_SCANCODE;
-    (void)SendInput(1, &esc_down, sizeof(INPUT));
+    if (GetForegroundWindow() != target || SendInput(1, &esc_down, sizeof(INPUT)) != 1) return false;
 
     // Hold ~45 ms (2-3 frames at 60 FPS) so DirectInput / RawInput / frame-polled games register Esc.
     Sleep(45);
@@ -158,10 +161,11 @@ inline void send_clean_escape_scancode() noexcept {
     esc_up.type = INPUT_KEYBOARD;
     esc_up.ki.wScan = 0x01;
     esc_up.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-    (void)SendInput(1, &esc_up, sizeof(INPUT));
+    if (SendInput(1, &esc_up, sizeof(INPUT)) != 1) return false;
 
     // Allow the game 1-2 frames to enter its pause menu before taking focus away.
     Sleep(25);
+    return true;
 }
 
 // Freezes and thaws target processes at 0% CPU.
@@ -176,6 +180,8 @@ public:
         DWORD pid = 0;
         std::uint64_t process_creation_time = 0;
     };
+
+    using BeforeSuspend = std::function<bool(FrozenProcess)>;
 
     enum class FreezeMethod {
         none,
@@ -293,7 +299,9 @@ public:
 
     [[nodiscard]] SuspendStatus suspend_process(DWORD pid,
                                                 std::string_view cover_apps_raw,
-                                                bool prefer_job_freeze = true) {
+                                                bool prefer_job_freeze = true,
+                                                std::uint64_t expected_creation = 0,
+                                                const BeforeSuspend& before_nt = {}) {
         if (!pid || pid == GetCurrentProcessId()) {
             return SuspendStatus::skipped_protected;
         }
@@ -309,7 +317,7 @@ public:
         bool saw_access_denied = false;
 
         if (prefer_job_freeze && api.job_freeze_ready()) {
-            const auto job_res = try_job_freeze(pid, cover_apps_raw, api);
+            const auto job_res = try_job_freeze(pid, cover_apps_raw, api, expected_creation);
             if (job_res == SuspendStatus::suspended ||
                 job_res == SuspendStatus::already_suspended ||
                 job_res == SuspendStatus::skipped_protected) {
@@ -320,7 +328,7 @@ public:
             }
         }
 
-        const auto nt_res = try_nt_suspend(pid, cover_apps_raw, api);
+        const auto nt_res = try_nt_suspend(pid, cover_apps_raw, api, expected_creation, before_nt);
         if (nt_res == SuspendStatus::failed && saw_access_denied) {
             return SuspendStatus::access_denied;
         }
@@ -407,62 +415,35 @@ public:
         last_method_ = FreezeMethod::none;
     }
 
-    [[nodiscard]] static bool is_original_alive_process(const FrozenProcess& entry) noexcept {
-        if (!entry.pid || entry.pid == GetCurrentProcessId()) return false;
+    // Keep inaccessible entries for a retry, but never resume without verifying identity.
+    [[nodiscard]] static bool may_still_exist(const FrozenProcess& entry) noexcept {
+        if (!entry.pid || !entry.process_creation_time || entry.pid == GetCurrentProcessId()) return false;
         const HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.pid);
-        if (!proc) return false;
-        const bool alive = freeze_detail::is_process_handle_alive(proc);
-        bool matches = alive;
-        if (matches && entry.process_creation_time != 0) {
-            const std::uint64_t actual = freeze_detail::query_process_creation_time(proc);
-            if (actual != 0 && actual != entry.process_creation_time) {
-                matches = false;
-            }
-        }
+        if (!proc) return GetLastError() != ERROR_INVALID_PARAMETER;
+        const auto actual = freeze_detail::query_process_creation_time(proc);
+        const bool keep = !actual || (actual == entry.process_creation_time &&
+                                      freeze_detail::is_process_handle_alive(proc));
         CloseHandle(proc);
-        return matches;
+        return keep;
     }
 
-    static int resume_recovered(const std::vector<FrozenProcess>& entries, int* resumed_count = nullptr) noexcept {
-        if (resumed_count) *resumed_count = 0;
-        if (entries.empty()) return 0;
-
+    static int resume_recovered(std::vector<FrozenProcess>& entries) noexcept {
         const auto& api = freeze_detail::NtdllFreezeApi::get();
-        int failures = 0;
-        for (const auto& entry : entries) {
-            if (!entry.pid || entry.pid == GetCurrentProcessId()) continue;
-            SetLastError(ERROR_SUCCESS);
+        std::erase_if(entries, [&](const FrozenProcess& entry) {
+            if (!entry.pid || !entry.process_creation_time || entry.pid == GetCurrentProcessId()) return true;
             const HANDLE proc = OpenProcess(
                 PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.pid);
-            if (!proc) {
-                if (GetLastError() == ERROR_ACCESS_DENIED) {
-                    ++failures;
-                }
-                continue;
-            }
-            const bool alive = freeze_detail::is_process_handle_alive(proc);
-            bool matches = alive;
-            if (matches && entry.process_creation_time != 0) {
-                const std::uint64_t actual = freeze_detail::query_process_creation_time(proc);
-                if (actual != 0 && actual != entry.process_creation_time) {
-                    matches = false;
-                }
-            }
-            if (matches) {
-                if (!api.ready()) {
-                    ++failures;
-                } else {
-                    const LONG status = api.resume_process(proc);
-                    if (status >= 0) {
-                        if (resumed_count) ++(*resumed_count);
-                    } else if (status != freeze_detail::kStatusProcessIsTerminating) {
-                        ++failures;
-                    }
-                }
+            if (!proc) return GetLastError() == ERROR_INVALID_PARAMETER;
+            const auto actual = freeze_detail::query_process_creation_time(proc);
+            bool done = actual && actual != entry.process_creation_time;
+            if (actual == entry.process_creation_time && api.ready()) {
+                const LONG status = api.resume_process(proc);
+                done = status >= 0 || status == freeze_detail::kStatusProcessIsTerminating;
             }
             CloseHandle(proc);
-        }
-        return failures;
+            return done;
+        });
+        return static_cast<int>(entries.size());
     }
 
 private:
@@ -515,7 +496,7 @@ private:
 
     [[nodiscard]] SuspendStatus try_job_freeze(DWORD pid,
                                                std::string_view cover_apps_raw,
-                                               const freeze_detail::NtdllFreezeApi& api) {
+                                               const freeze_detail::NtdllFreezeApi& api, std::uint64_t expected_creation) {
         SetLastError(ERROR_SUCCESS);
         const HANDLE proc = OpenProcess(
             PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -536,12 +517,16 @@ private:
         }
 
         const std::uint64_t creation_time = freeze_detail::query_process_creation_time(proc);
+        if (!creation_time || (expected_creation && creation_time != expected_creation)) {
+            CloseHandle(proc);
+            return SuspendStatus::failed;
+        }
 
         // Reuse cached Job Object for this exact process instance if already assigned.
         for (auto& entry : tracked_) {
             if (entry.method == FreezeMethod::job_freeze && entry.job_handle &&
                 entry.pid == pid &&
-                (creation_time == 0 || entry.process_creation_time == creation_time)) {
+                entry.process_creation_time == creation_time) {
                 CloseHandle(proc);
                 if (entry.active) {
                     return SuspendStatus::already_suspended;
@@ -585,7 +570,8 @@ private:
 
     [[nodiscard]] SuspendStatus try_nt_suspend(DWORD pid,
                                                std::string_view cover_apps_raw,
-                                               const freeze_detail::NtdllFreezeApi& api) {
+                                               const freeze_detail::NtdllFreezeApi& api, std::uint64_t expected_creation,
+                                               const BeforeSuspend& before_nt) {
         if (!api.ready()) {
             return SuspendStatus::failed;
         }
@@ -611,6 +597,16 @@ private:
         }
 
         const std::uint64_t creation_time = freeze_detail::query_process_creation_time(proc);
+        if (!creation_time || (expected_creation && creation_time != expected_creation)) {
+            CloseHandle(proc);
+            return SuspendStatus::failed;
+        }
+        // Reserve storage before suspending so recording the handle cannot allocate.
+        tracked_.reserve(tracked_.size() + 1);
+        if (before_nt && !before_nt({pid, creation_time})) {
+            CloseHandle(proc);
+            return SuspendStatus::failed;
+        }
         const LONG status = api.suspend_process(proc);
         if (status < 0) {
             CloseHandle(proc);

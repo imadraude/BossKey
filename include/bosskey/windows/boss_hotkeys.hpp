@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <bitset>
+#include <array>
 
 namespace bosskey::win {
 
@@ -30,6 +32,9 @@ public:
     };
 
     void reset() noexcept {
+        devices_ = {};
+        held_keys_.reset();
+        last_extra_down_ = 0;
         left_latched_ = false;
         right_latched_ = false;
         left_armed_ = false;
@@ -102,7 +107,6 @@ public:
         // WM_INPUT is dequeued, so os_* may already read false for a key still in the queue.
         // Only self-heal stale physical flags (e.g. missed KEYUP across UAC / Lock screen)
         // when the key has been held for > 1500 ms without a matching OS key-down state.
-        constexpr ULONGLONG kStaleHealMs = 1500u;
         auto is_stale = [&](ULONGLONG down_tick) noexcept {
             return down_tick == 0 || (now >= down_tick && (now - down_tick) >= kStaleHealMs);
         };
@@ -173,25 +177,85 @@ public:
             return out;
         }
 
-        out.decision = handle(vk, down, up, false, false, false, false);
+        out.decision = handle(vk, down, up, false, false, false, false, now);
         return out;
+    }
+
+    void remove_device(HANDLE device) noexcept {
+        for (auto& d : devices_) {
+            if (d.id != device) continue;
+            d = {};
+            std::bitset<256> remaining;
+            for (const auto& other : devices_) remaining |= other.keys;
+            held_keys_ &= remaining;
+            lctrl_phys_ = remaining[VK_LCONTROL];
+            rctrl_phys_ = remaining[VK_RCONTROL];
+            lalt_phys_ = remaining[VK_LMENU];
+            ralt_phys_ = remaining[VK_RMENU];
+            lshift_phys_ = remaining[VK_LSHIFT];
+            rshift_phys_ = remaining[VK_RSHIFT];
+            lwin_phys_ = remaining[VK_LWIN];
+            rwin_phys_ = remaining[VK_RWIN];
+            left_armed_ = right_armed_ = false;
+            left_latched_ = right_latched_ = false;
+            return;
+        }
     }
 
     RawDecision handle_raw_input(const RAWINPUT& raw) noexcept {
         if (raw.header.dwType != RIM_TYPEKEYBOARD || !raw.header.hDevice) return {};
+        const UINT vk = resolve_raw_vkey(raw.data.keyboard);
+        if (!vk || vk >= 256) return {};
+        const bool down = !(raw.data.keyboard.Flags & RI_KEY_BREAK);
+        if (down && held_keys_.any()) reconcile_held_keys(vk, GetTickCount64(), key_held);
+        // A release on one keyboard must not release the same key on another.
+        Device* current = nullptr;
+        bool other_held = false;
+        for (auto& d : devices_) {
+            if (d.id == raw.header.hDevice) current = &d;
+            else {
+                if (!current && !d.id) current = &d;
+                other_held |= d.keys[vk];
+            }
+        }
+        if (!current) {
+            left_armed_ = right_armed_ = false;
+            return {};
+        }
+        if (!down && !current->keys[vk]) return {};
+        current->id = raw.header.hDevice;
+        current->keys[vk] = down;
+        if (current->keys.none()) current->id = nullptr;
+        if (!down && other_held) return {};
         // OS state can only clear a previously pressed modifier. Avoid querying
         // Windows for every modifier on ordinary key events and auto-repeat.
-        return handle_raw_keyboard_with_os(
+        auto result = handle_raw_keyboard_with_os(
             raw.data.keyboard, true,
             lctrl_phys_ && key_held(VK_LCONTROL), lalt_phys_ && key_held(VK_LMENU),
             rctrl_phys_ && key_held(VK_RCONTROL), ralt_phys_ && key_held(VK_RMENU),
             (lshift_phys_ || rshift_phys_) && key_held(VK_SHIFT),
             (lwin_phys_ || rwin_phys_) && (key_held(VK_LWIN) || key_held(VK_RWIN)));
+        // Also clear stale per-device modifiers when the OS reconciliation above
+        // dropped the aggregate flag after a lost release.
+        if (down && (vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU)) {
+            for (auto& d : devices_) {
+                if (!lctrl_phys_) d.keys.reset(VK_LCONTROL);
+                if (!rctrl_phys_) d.keys.reset(VK_RCONTROL);
+                if (!lalt_phys_) d.keys.reset(VK_LMENU);
+                if (!ralt_phys_) d.keys.reset(VK_RMENU);
+                if (d.keys.none()) d.id = nullptr;
+            }
+        }
+        if (require_clean_chord_release_ && down) {
+            if (!current->keys[VK_LCONTROL] || !current->keys[VK_LMENU]) left_armed_ = false;
+            if (!current->keys[VK_RCONTROL] || !current->keys[VK_RMENU]) right_armed_ = false;
+        }
+        return result;
     }
 
     Decision handle(UINT vk, bool down, bool up,
                     bool lctrl_held, bool lalt_held,
-                    bool rctrl_held, bool ralt_held) noexcept {
+                    bool rctrl_held, bool ralt_held, ULONGLONG now_ms = 0) noexcept {
         if (vk == VK_LCONTROL || vk == VK_LMENU) {
             if (down) {
                 right_armed_ = false;
@@ -215,6 +279,10 @@ public:
             }
             return handle_chord(vk, VK_RCONTROL, down, up, rctrl_held, ralt_held,
                                 right_latched_, right_armed_);
+        }
+        if (vk < held_keys_.size() && vk != VK_PAUSE) {
+            held_keys_.set(vk, down);
+            if (down) last_extra_down_ = now_ms ? now_ms : GetTickCount64();
         }
         if (down) {
             // Any intervening third key (e.g. Ctrl+Alt+Del, Ctrl+Alt+Tab, Ctrl+Alt+L) cancels armed reveal.
@@ -282,6 +350,9 @@ public:
     }
 
     Decision handle_hook_event(WPARAM message, const KBDLLHOOKSTRUCT& event) noexcept {
+        if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
+            !(event.flags & LLKHF_INJECTED) && held_keys_.any())
+            reconcile_held_keys(event.vkCode, GetTickCount64(), key_held);
         return handle_hook_event_with_os(
             message, event,
             key_held(VK_LCONTROL), key_held(VK_LMENU),
@@ -289,7 +360,21 @@ public:
             extra_modifier_held());
     }
 
+    // Allow queued input to catch up before polling for a lost key release.
+    template<class IsHeld>
+    void reconcile_held_keys(UINT vk, ULONGLONG now, IsHeld is_held) noexcept {
+        if (!require_clean_chord_release_ || now < last_extra_down_ ||
+            now - last_extra_down_ < kStaleHealMs) return;
+        if (vk != VK_LCONTROL && vk != VK_RCONTROL && vk != VK_LMENU && vk != VK_RMENU) return;
+        for (UINT key = 0; key < held_keys_.size(); ++key)
+            if (held_keys_[key] && !is_held(static_cast<int>(key))) {
+                held_keys_.reset(key);
+                for (auto& d : devices_) d.keys.reset(key);
+            }
+    }
+
 private:
+    static constexpr ULONGLONG kStaleHealMs = 1500u;
     static bool key_held(int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; }
 
     static bool extra_modifier_held() noexcept {
@@ -314,12 +399,20 @@ private:
         if (!down || latched) return {};
         latched = true;
         if (require_clean_chord_release_) {
-            armed = true;
+            armed = held_keys_.none();
             return {};
         }
         return {false, true};
     }
 
+    // Track only down/up state. Holding a movement key must not delay hiding.
+    struct Device {
+        HANDLE id = nullptr;
+        std::bitset<256> keys;
+    };
+    std::array<Device, 16> devices_{};
+    std::bitset<256> held_keys_;
+    ULONGLONG last_extra_down_ = 0;
     bool require_clean_chord_release_ = false;
     bool left_latched_ = false;
     bool right_latched_ = false;

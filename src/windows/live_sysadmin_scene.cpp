@@ -3884,8 +3884,8 @@ float LiveSceneSession::terminal_height(float height) const noexcept {
     return std::clamp(preferred, std::min(121.f, limit), limit);
 }
 
-void LiveSceneSession::paint() {
-    if (!ensure_d2d() || !target_) return;
+bool LiveSceneSession::paint() {
+    if (!ensure_d2d() || !target_) return false;
 
     zones_.clear();
     pane_rects_ = {};
@@ -3956,10 +3956,12 @@ void LiveSceneSession::paint() {
     // Reuse the output panel for the terminal instead of stacking two logs.
     draw_desk(desk, full, terminal);
 
-    if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
+    if (FAILED(target_->EndDraw())) {
         brushes_.clear();
         target_.Reset();
+        return false;
     }
+    return true;
 }
 
 } // namespace bosskey::win

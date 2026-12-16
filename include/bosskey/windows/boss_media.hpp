@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -220,14 +221,8 @@ struct TrackedMediaSession {
 // Inspects active Windows Runtime GSMTC media sessions (Edge, Chrome, Spotify,
 // media players) and pauses only sessions currently playing. All WinRT calls run
 // on a dedicated MTA worker thread so the UI/WH_KEYBOARD_LL thread never blocks.
-class BossMediaController {
+class BossMediaWorker final : public std::enable_shared_from_this<BossMediaWorker> {
 public:
-    BossMediaController() = default;
-    ~BossMediaController() { reset(); }
-
-    BossMediaController(const BossMediaController&) = delete;
-    BossMediaController& operator=(const BossMediaController&) = delete;
-
     [[nodiscard]] std::size_t paused_count() const noexcept {
         return paused_count_.load(std::memory_order_acquire);
     }
@@ -261,38 +256,23 @@ public:
         return approx;
     }
 
-    void drain_and_stop() noexcept {
+    void stop(bool drain) noexcept {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!worker_.joinable()) {
-                paused_count_.store(0, std::memory_order_release);
-                return;
+            std::lock_guard lock(mutex_);
+            if (!worker_.joinable()) return;
+            if (!drain) {
+                stop_requested_.store(true, std::memory_order_release);
+                queue_.clear();
             }
-            queue_.push_back(Command::drain);
+            queue_.push_back(drain ? Command::drain : Command::stop);
         }
         cv_.notify_one();
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        paused_count_.store(0, std::memory_order_release);
-    }
-
-    void reset() noexcept {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_requested_.store(true, std::memory_order_release);
-            if (!worker_.joinable()) {
-                paused_count_.store(0, std::memory_order_release);
-                return;
-            }
-            queue_.clear();
-            queue_.push_back(Command::stop);
-        }
-        cv_.notify_one();
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        paused_count_.store(0, std::memory_order_release);
+        std::unique_lock lock(mutex_);
+        const bool done = cv_.wait_for(lock, std::chrono::milliseconds(drain ? 1800 : 250),
+                                       [this] { return stopped_; });
+        lock.unlock();
+        if (done) worker_.join();
+        else worker_.detach();
     }
 
 private:
@@ -300,7 +280,13 @@ private:
 
     void ensure_worker_locked() {
         if (!worker_.joinable()) {
-            worker_ = std::thread([this] { worker_loop(); });
+            stopped_ = false;
+            worker_ = std::thread([self = shared_from_this()] {
+                self->worker_loop();
+                std::lock_guard lock(self->mutex_);
+                self->stopped_ = true;
+                self->cv_.notify_all();
+            });
         }
     }
 
@@ -334,7 +320,7 @@ private:
                 if (winrt.ok()) {
                     const ULONGLONG start = GetTickCount64();
                     in_flight = update_transport(true, true);
-                    while (in_flight && GetTickCount64() - start < 500) {
+                    while (in_flight && GetTickCount64() - start < 1500) {
                         Sleep(20);
                         in_flight = update_transport(true, false);
                     }
@@ -403,7 +389,8 @@ private:
         for (auto& tracked : tracked_sessions_) {
             const State before = tracked.state;
             tracked.poll();
-            if (restoring && tracked.state == State::paused && (retry_paused || before == State::pausing)) {
+            if (restoring && tracked.state == State::paused &&
+                (retry_paused || before == State::pausing || before == State::resuming)) {
                 tracked.request_resume();
             } else if (!restoring && before == State::resuming && tracked.state == State::finished) {
                 tracked.request_pause();
@@ -464,8 +451,25 @@ private:
     std::condition_variable cv_;
     std::deque<Command> queue_;
     std::thread worker_;
+    bool stopped_ = false;
     std::atomic<std::size_t> paused_count_{0};
     std::atomic<bool> stop_requested_{false};
+};
+
+// A blocked WinRT call can outlive shutdown. The worker owns its COM objects
+// until it has returned and released them on its own apartment.
+class BossMediaController {
+    std::shared_ptr<BossMediaWorker> worker_ = std::make_shared<BossMediaWorker>();
+public:
+    BossMediaController() = default;
+    BossMediaController(const BossMediaController&) = delete;
+    BossMediaController& operator=(const BossMediaController&) = delete;
+    ~BossMediaController() { reset(); }
+    std::size_t paused_count() const noexcept { return worker_->paused_count(); }
+    int pause_active_media() { return worker_->pause_active_media(); }
+    int restore_media() { return worker_->restore_media(); }
+    void drain_and_stop() noexcept { worker_->stop(true); }
+    void reset() noexcept { worker_->stop(false); }
 };
 
 } // namespace bosskey::win

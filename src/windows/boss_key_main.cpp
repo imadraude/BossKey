@@ -22,10 +22,12 @@ constexpr UINT kOpenSettings = WM_APP + 2;
 constexpr UINT kToggle = WM_APP + 3;
 constexpr UINT kResetHotkeys = WM_APP + 4;
 constexpr UINT kAudioDone = WM_APP + 5;
+constexpr UINT kTrayLost = WM_APP + 6;
 constexpr int kTraySettings = 1;
 constexpr int kTrayRestore = 2;
 constexpr int kTrayExit = 3;
 constexpr UINT_PTR kSettleTimer = 1;
+constexpr UINT_PTR kTrayRetryTimer = 2;
 constexpr UINT kSettleDelaysMs[] = {100u, 180u, 220u, 250u};
 constexpr UINT kActiveWatchdogMs = 500u;
 
@@ -159,7 +161,8 @@ private:
                 pending_.reset();
             }
             const double t0 = bosskey::win::qpc_now_ms();
-            (void)Shell_NotifyIconW(NIM_MODIFY, &data);
+            if (!Shell_NotifyIconW(NIM_MODIFY, &data))
+                (void)PostMessageW(data.hWnd, kTrayLost, 0, 0);
             const double dt = bosskey::win::qpc_now_ms() - t0;
             bosskey::win::BossPerfLogger::instance().logf("TRAY_MODIFY_DONE dt=%.1fms", dt);
         }
@@ -224,7 +227,7 @@ public:
         // Fail-closed startup recovery: keep any orphaned windows/audio hidden & muted
         // until the user explicitly chooses "Відновити вікна та звук".
         (void)controller_.load_pending_recovery();
-        (void)update_tray(NIM_ADD);
+        register_tray();
 
         settings_.set_callbacks(
             [this](const bosskey::boss_key::BossKeyConfig& config) {
@@ -363,7 +366,7 @@ private:
         active_ = this;
 
         try {
-            hook_thread_ = std::thread([this, ready_event] {
+            hook_thread_ = std::jthread([this, ready_event](std::stop_token stop) {
                 // Force creation of the thread message queue before signalling readiness.
                 MSG msg{};
                 PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
@@ -387,7 +390,7 @@ private:
                     RAWINPUTDEVICE rid{};
                     rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
                     rid.usUsage = 0x06;     // HID_USAGE_GENERIC_KEYBOARD
-                    rid.dwFlags = RIDEV_INPUTSINK;
+                    rid.dwFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
                     rid.hwndTarget = raw_hwnd;
                     raw_registered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
                 }
@@ -407,7 +410,7 @@ private:
                 SetEvent(ready_event);
                 if (!raw_registered && !fallback_hook) return;
 
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                while (!stop.stop_requested() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
                     if (msg.message == kResetHotkeys) {
                         hotkeys_.reset();
                         continue;
@@ -438,15 +441,14 @@ private:
         }
 
         const DWORD waited = WaitForSingleObject(ready_event, 3000);
+        const bool started = waited == WAIT_OBJECT_0 && hook_installed_.load(std::memory_order_acquire);
+        if (!started) stop_hook_thread();
         CloseHandle(ready_event);
-        if (waited != WAIT_OBJECT_0 || !hook_installed_.load(std::memory_order_acquire)) {
-            stop_hook_thread();
-            return false;
-        }
-        return true;
+        return started;
     }
 
     void stop_hook_thread() noexcept {
+        hook_thread_.request_stop();
         hook_target_window_.store(nullptr, std::memory_order_release);
         const DWORD tid = hook_tid_.load(std::memory_order_acquire);
         if (tid != 0) {
@@ -508,12 +510,25 @@ private:
         return Shell_NotifyIconW(operation, &icon) != FALSE;
     }
 
+    void register_tray() {
+        if (cleaned_up_ || !window_) return;
+        if (update_tray(NIM_ADD) || update_tray(NIM_MODIFY)) {
+            KillTimer(window_, kTrayRetryTimer);
+            if (controller_.recovery_error()) update_tray_async();
+        } else {
+            (void)SetTimer(window_, kTrayRetryTimer, 2000, nullptr);
+        }
+    }
+
     void update_tray_async(const wchar_t* warning = nullptr) {
+        if (!warning && controller_.recovery_error()) {
+            warning = L"Не вдалося прочитати або зберегти дані відновлення. Перевірте файл boss_recovery.ini.";
+        }
         if (!window_) return;
         tray_updater_.enqueue_modify(make_tray_icon_data(warning));
     }
 
-    void toggle() {
+    void toggle(HWND pressed_window = nullptr) {
         const double posted_ms = last_toggle_post_ms_.exchange(0.0, std::memory_order_acq_rel);
         if (posted_ms > 0.0) {
             const double delay = bosskey::win::qpc_now_ms() - posted_ms;
@@ -527,7 +542,9 @@ private:
             return;
         }
         if (!controller_.active()) reload_settings();
-        const auto result = controller_.toggle(instance_, allow_capture_);
+        const HWND foreground = GetForegroundWindow();
+        const bool same_target = pressed_window && pressed_window == foreground;
+        const auto result = controller_.toggle(instance_, allow_capture_, false, foreground, same_target);
         if (result.session_busy) {
             update_tray_async(L"BossKey уже ввімкнено в іншій копії програми.");
         } else if (!result.toggled && result.window_restore_pending) {
@@ -552,6 +569,8 @@ private:
             if (result.now_active) {
                 if (result.cover_failed) {
                     warning = L"Не вдалося показати робоче вікно або сцену.";
+                } else if (result.pause_failed && !result.uipi_blocked) {
+                    warning = L"Не вдалося надіслати Esc. Гра може продовжувати працювати.";
                 } else if (result.uipi_blocked > 0 && result.audio_failures > 0) {
                     warning = L"Деякі вікна програм, запущених від адміністратора, лишилися видимими. "
                               L"На частині пристроїв звук залишився ввімкненим.";
@@ -575,6 +594,7 @@ private:
     }
 
     void start_settle_timer() noexcept {
+        capture_warning_ = display_warning_ = false;
         settle_step_ = 0;
         if (window_) {
             (void)SetTimer(window_, kSettleTimer, kSettleDelaysMs[0], nullptr);
@@ -608,7 +628,9 @@ private:
     }
 
     void on_audio_done(bool was_restore, int failures) {
+        const bool had_error = controller_.recovery_error();
         controller_.on_audio_operation_done();
+        if (was_restore || (!had_error && controller_.recovery_error())) update_tray_async();
         if (failures > 0) {
             update_tray_async(was_restore
                                   ? L"Не вдалося відновити звук на деяких пристроях. "
@@ -625,6 +647,8 @@ private:
         }
         if (!controller_.active()) reload_settings();
         settings_.show(GetForegroundWindow(), settings_path_, exe_path_, allow_capture_);
+        if (settings_.capture_error())
+            update_tray_async(L"Windows не підтвердила зміну захисту вікна налаштувань від захоплення.");
     }
 
     void tray_menu() {
@@ -717,6 +741,10 @@ private:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(data->lpCreateParams));
         }
         auto* self = reinterpret_cast<BossKeyApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (message == WM_INPUT_DEVICE_CHANGE && self && wp == GIDC_REMOVAL) {
+            self->hotkeys_.remove_device(reinterpret_cast<HANDLE>(lp));
+            return 0;
+        }
         if (message == WM_INPUT && self) {
             RAWINPUT raw{};
             UINT size = sizeof(raw);
@@ -734,7 +762,7 @@ private:
                         self->last_toggle_post_ms_.store(bosskey::win::qpc_now_ms(), std::memory_order_release);
                         bosskey::win::BossPerfLogger::instance().logf(
                             "RAW_TOGGLE_POST active=%d", active_mode ? 1 : 0);
-                        PostMessageW(target, kToggle, 0, 0);
+                        PostMessageW(target, kToggle, 0, reinterpret_cast<LPARAM>(GetForegroundWindow()));
                     }
                 }
             }
@@ -769,7 +797,7 @@ private:
                     active_->last_toggle_post_ms_.store(bosskey::win::qpc_now_ms(), std::memory_order_release);
                     bosskey::win::BossPerfLogger::instance().logf(
                         "HOOK_TOGGLE_POST active=%d", active_mode ? 1 : 0);
-                    PostMessageW(target, kToggle, 0, 0);
+                    PostMessageW(target, kToggle, 0, reinterpret_cast<LPARAM>(GetForegroundWindow()));
                 }
             }
             if (decision.swallow) return 1;
@@ -785,12 +813,12 @@ private:
         auto* self = reinterpret_cast<BossKeyApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, message, wp, lp);
         if (self->taskbar_created_ && message == self->taskbar_created_) {
-            (void)self->update_tray(NIM_ADD);
+            self->register_tray();
             return 0;
         }
         switch (message) {
         case kToggle:
-            self->toggle();
+            self->toggle(reinterpret_cast<HWND>(lp));
             return 0;
         case kAudioDone:
             self->on_audio_done(wp != 0, static_cast<int>(lp));
@@ -798,11 +826,18 @@ private:
         case kOpenSettings:
             self->show_settings();
             return 0;
+        case kTrayLost:
+            (void)SetTimer(hwnd, kTrayRetryTimer, 2000, nullptr);
+            return 0;
         case kTrayMessage:
             if (lp == WM_LBUTTONUP) self->show_settings();
             if (lp == WM_RBUTTONUP) self->tray_menu();
             return 0;
         case WM_TIMER:
+            if (wp == kTrayRetryTimer) {
+                self->register_tray();
+                return 0;
+            }
             if (wp == kSettleTimer) {
                 KillTimer(hwnd, kSettleTimer);
                 bool keep_checking = true;
@@ -813,10 +848,20 @@ private:
                     const bool log_perf = bosskey::win::BossPerfLogger::instance().enabled() &&
                         bosskey::win::BossPerfLogger::instance().ms_since_activation() < 30000.0;
                     const double ts0 = log_perf ? bosskey::win::qpc_now_ms() : 0.0;
+                    const bool had_error = self->controller_.recovery_error();
                     self->controller_.settle_active(
                         self->instance_, self->allow_capture_,
                         self->settings_.is_visible() || self->menu_open_,
                         in_fast_phase);
+                    if (!had_error && self->controller_.recovery_error()) self->update_tray_async();
+                    const bool capture = self->controller_.capture_error();
+                    const bool display = self->controller_.display_error();
+                    if (display && !self->display_warning_)
+                        self->update_tray_async(L"Проблема з відображенням шторки. Перевірте всі монітори.");
+                    if (capture && !self->capture_warning_)
+                        self->update_tray_async(L"Windows не підтвердила зміну захисту від захоплення екрана.");
+                    self->capture_warning_ = capture;
+                    self->display_warning_ = display;
                     if (log_perf) {
                         const double sdt = bosskey::win::qpc_now_ms() - ts0;
                         if (sdt > 40.0) {
@@ -833,15 +878,20 @@ private:
                 }
                 keep_checking = self->controller_.settle_restore(final_step);
                 ++self->settle_step_;
-                if (keep_checking && self->settle_step_ < std::size(kSettleDelaysMs)) {
+                if (!keep_checking) {
+                    self->update_tray_async();
+                } else if (self->settle_step_ < std::size(kSettleDelaysMs)) {
                     (void)SetTimer(hwnd, kSettleTimer, kSettleDelaysMs[self->settle_step_], nullptr);
-                } else if (keep_checking && !self->controller_.active()) {
+                } else if (!self->controller_.active()) {
                     self->update_tray_async(
                         L"Не вдалося повернути деякі вікна. У треї виберіть «Відновити вікна та звук».");
                 }
                 return 0;
             }
             break;
+        case WM_DEVICECHANGE:
+            self->controller_.on_device_change();
+            return TRUE;
         case WM_DISPLAYCHANGE:
             self->controller_.on_display_change(self->instance_, self->allow_capture_);
             return 0;
@@ -869,7 +919,9 @@ private:
     HICON tray_icon_ = nullptr;
     bool tray_icon_owned_ = false;
     bool cleaned_up_ = false;
-    std::thread hook_thread_;
+    bool capture_warning_ = false;
+    bool display_warning_ = false;
+    std::jthread hook_thread_;
     std::atomic<HWND> hook_target_window_{nullptr};
     std::atomic<DWORD> hook_tid_{0};
     std::atomic<bool> hook_installed_{false};

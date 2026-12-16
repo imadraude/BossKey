@@ -88,7 +88,7 @@ BossKeySettingsForm::~BossKeySettingsForm() {
 void BossKeySettingsForm::set_capture_allowed(bool allow_capture) noexcept {
     allow_capture_ = allow_capture;
     if (hwnd_) {
-        (void)SetWindowDisplayAffinity(hwnd_, allow_capture ? 0u : 0x11u);
+        affinity_ok_ = bosskey::win::cover_detail::apply_affinity(hwnd_, allow_capture);
     }
 }
 
@@ -237,7 +237,8 @@ void BossKeySettingsForm::apply_edit_font(HWND edit) {
     cf.dwMask = CFM_COLOR | CFM_BACKCOLOR | CFM_FACE | CFM_SIZE;
     cf.crTextColor = bosskey::win::theme::win32_rgb(bosskey::win::theme::kTextPrimary);
     cf.crBackColor = bosskey::win::theme::win32_rgb(bosskey::win::theme::kBgInput);
-    cf.yHeight = 190;
+    const auto monitor_dpi = GetDpiForWindow(hwnd_);
+    cf.yHeight = monitor_dpi ? MulDiv(190, static_cast<int>(dpi_), static_cast<int>(monitor_dpi)) : 190;
     wcscpy_s(cf.szFaceName, L"Segoe UI");
     SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&cf));
 }
@@ -262,61 +263,31 @@ void BossKeySettingsForm::position_window(HWND anchor) {
     HMONITOR mon = (anchor && IsWindow(anchor))
         ? MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST)
         : MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
-    dpi_ = form_utils::query_monitor_dpi(mon, hwnd_);
-    const float scale = static_cast<float>(dpi_) / 96.0f;
-
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    RECT work{0, 0, 1920, 1040};
-    if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
-
-    const int work_w = std::max<int>(520, work.right - work.left);
-    const int work_h = std::max<int>(500, work.bottom - work.top);
-    const int px_w = std::min(static_cast<int>(std::lround(kBaseW * scale)), work_w - 24);
-    const int px_h = std::min(static_cast<int>(std::lround(kBaseH * scale)), work_h - 24);
-
-    dip_w_ = static_cast<float>(px_w) / scale;
-    dip_h_ = static_cast<float>(px_h) / scale;
-    phys_w_ = px_w;
-    phys_h_ = px_h;
-
-    const int x = work.left + (work_w - px_w) / 2;
-    const int y = work.top + (work_h - px_h) / 2;
-    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, px_w, px_h, SWP_NOACTIVATE);
-    if (target_) {
-        (void)target_->Resize(D2D1::SizeU(static_cast<UINT32>(px_w), static_cast<UINT32>(px_h)));
-        target_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-    }
-    layout_edits();
+    fit_window(mon, form_utils::query_monitor_dpi(mon, hwnd_), nullptr);
 }
 
-void BossKeySettingsForm::on_dpi_changed(UINT new_dpi, const RECT* suggested_rect) {
-    if (!hwnd_ || new_dpi == 0) return;
-    dpi_ = new_dpi;
+void BossKeySettingsForm::fit_window(HMONITOR mon, UINT monitor_dpi, const RECT* suggested_rect) {
+    if (!hwnd_ || !monitor_dpi) return;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    const auto& work = mi.rcWork;
+    const int width = work.right - work.left;
+    const int height = work.bottom - work.top;
+    dpi_ = fitted_dpi(monitor_dpi, width, height);
     const float scale = static_cast<float>(dpi_) / 96.0f;
-
-    const int px_w = std::max(320, static_cast<int>(std::lround(kBaseW * scale)));
-    const int px_h = std::max(300, static_cast<int>(std::lround(kBaseH * scale)));
-    dip_w_ = static_cast<float>(px_w) / scale;
-    dip_h_ = static_cast<float>(px_h) / scale;
-    phys_w_ = px_w;
-    phys_h_ = px_h;
-
-    int x = 0;
-    int y = 0;
-    if (suggested_rect) {
-        x = suggested_rect->left;
-        y = suggested_rect->top;
-    } else {
-        RECT cur{};
-        GetWindowRect(hwnd_, &cur);
-        x = cur.left;
-        y = cur.top;
-    }
-
-    SetWindowPos(hwnd_, nullptr, x, y, px_w, px_h, SWP_NOZORDER | SWP_NOACTIVATE);
+    phys_w_ = std::min(width, static_cast<int>(std::lround(kBaseW * scale)));
+    phys_h_ = std::min(height, static_cast<int>(std::lround(kBaseH * scale)));
+    dip_w_ = static_cast<float>(phys_w_) / scale;
+    dip_h_ = static_cast<float>(phys_h_) / scale;
+    const int x = suggested_rect ? std::clamp(suggested_rect->left, work.left, work.right - phys_w_)
+                                 : work.left + (width - phys_w_) / 2;
+    const int y = suggested_rect ? std::clamp(suggested_rect->top, work.top, work.bottom - phys_h_)
+                                 : work.top + (height - phys_h_) / 2;
+    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, phys_w_, phys_h_,
+                 SWP_NOACTIVATE | (suggested_rect ? SWP_NOZORDER : 0u));
     if (target_) {
-        (void)target_->Resize(D2D1::SizeU(static_cast<UINT32>(px_w), static_cast<UINT32>(px_h)));
+        (void)target_->Resize(D2D1::SizeU(static_cast<UINT32>(phys_w_), static_cast<UINT32>(phys_h_)));
         target_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     }
     layout_edits();
@@ -358,16 +329,7 @@ void BossKeySettingsForm::sync_controls_to_page() {
 
 void BossKeySettingsForm::open_picker_page() {
     draft_.cover_app = form_utils::to_utf8(get_edit_text(edit_apps_));
-    selected_selectors_.clear();
-    for (const auto& item : bosskey::boss_key::parse_cover_apps(draft_.cover_app)) {
-        if (const auto proc = bosskey::boss_key::extract_process_name(item); !proc.empty()) {
-            const std::string normalized = "ahk_exe " + proc;
-            selected_selectors_[bosskey::boss_key::ascii_lower(normalized)] = normalized;
-            selected_selectors_[bosskey::boss_key::ascii_lower(proc)] = normalized;
-        } else {
-            selected_selectors_[bosskey::boss_key::ascii_lower(item)] = item;
-        }
-    }
+    selected_selectors_ = bosskey::boss_key::parse_cover_apps(draft_.cover_app);
     picker_filter_ = PickerFilter::all;
     picker_scroll_ = 0;
     set_edit_text(edit_search_, L"");
@@ -386,7 +348,7 @@ void BossKeySettingsForm::refresh_picker_candidates() {
     for (const auto& running : bosskey::win::enumerate_cover_candidates()) {
         const std::string proc_l = bosskey::boss_key::ascii_lower(running.process);
         seen_proc[proc_l] = true;
-        const bool checked = is_selector_selected(running.selector, running.process);
+        const bool checked = is_selector_selected(running.selector);
         all_candidates_.push_back(boss_form_detail::PickerCandidate{
             boss_form_detail::PickerCandidate::Kind::running,
             running.process,
@@ -406,35 +368,29 @@ void BossKeySettingsForm::refresh_picker_candidates() {
             proc,
             std::string(preset.title),
             sel,
-            is_selector_selected(sel, proc)
+            is_selector_selected(sel)
         });
     }
 
-    for (const auto& [norm, orig] : selected_selectors_) {
-        bool matched = false;
-        for (const auto& c : all_candidates_) {
-            if (bosskey::boss_key::ascii_lower(c.selector) == norm ||
-                bosskey::boss_key::ascii_lower(c.process) == norm) {
-                matched = true;
-                break;
-            }
-        }
+    for (const auto& orig : selected_selectors_) {
+        const auto normalized = bosskey::boss_key::normalize_cover_selector(orig);
+        const bool matched = std::ranges::any_of(all_candidates_, [&](const auto& c) {
+            return bosskey::boss_key::selector_equal(c.selector, normalized);
+        });
         if (!matched) {
             all_candidates_.push_back(boss_form_detail::PickerCandidate{
                 boss_form_detail::PickerCandidate::Kind::custom,
-                orig,
-                "(Збережений селектор)",
-                orig,
-                true
+                orig, "(Збережений селектор)", normalized, true
             });
         }
     }
     rebuild_filtered_candidates();
 }
 
-bool BossKeySettingsForm::is_selector_selected(std::string_view selector, std::string_view process) const {
-    return selected_selectors_.contains(bosskey::boss_key::ascii_lower(selector)) ||
-           selected_selectors_.contains(bosskey::boss_key::ascii_lower(process));
+bool BossKeySettingsForm::is_selector_selected(std::string_view selector) const {
+    return std::ranges::any_of(selected_selectors_, [&](const auto& value) {
+        return bosskey::boss_key::selector_equal(bosskey::boss_key::normalize_cover_selector(value), selector);
+    });
 }
 
 void BossKeySettingsForm::rebuild_filtered_candidates() {
@@ -468,39 +424,19 @@ void BossKeySettingsForm::toggle_picker_row(int visible_row) {
     if (idx_pos < 0 || idx_pos >= static_cast<int>(filtered_indices_.size())) return;
     auto& item = all_candidates_[filtered_indices_[static_cast<std::size_t>(idx_pos)]];
     const bool new_checked = !item.checked;
-    const auto item_kind = item.kind;
-    item.checked = new_checked;
-    const std::string norm_sel = bosskey::boss_key::ascii_lower(item.selector);
-    const std::string norm_proc = bosskey::boss_key::ascii_lower(item.process);
-    if (item_kind != boss_form_detail::PickerCandidate::Kind::custom) {
-        for (auto& cand : all_candidates_) {
-            if (cand.kind != boss_form_detail::PickerCandidate::Kind::custom &&
-                bosskey::boss_key::ascii_lower(cand.selector) == norm_sel) {
-                cand.checked = new_checked;
-            }
-        }
+    auto matches = [&](const auto& value) {
+        return bosskey::boss_key::selector_equal(bosskey::boss_key::normalize_cover_selector(value), item.selector);
+    };
+    for (auto& cand : all_candidates_) {
+        if (matches(cand.selector)) cand.checked = new_checked;
     }
-    if (new_checked) {
-        selected_selectors_[norm_sel] = item.selector;
-    } else {
-        selected_selectors_.erase(norm_sel);
-        selected_selectors_.erase(norm_proc);
-    }
+    if (new_checked) selected_selectors_.push_back(item.selector);
+    else std::erase_if(selected_selectors_, matches);
     request_redraw();
 }
 
 void BossKeySettingsForm::apply_picker_selection() {
-    std::vector<std::string> ordered;
-    for (const auto& c : all_candidates_) {
-        if (c.checked) {
-            ordered.push_back(c.selector);
-        }
-    }
-    for (const auto& [norm, orig] : selected_selectors_) {
-        (void)norm;
-        ordered.push_back(orig);
-    }
-    draft_.cover_app = bosskey::boss_key::format_cover_apps(ordered);
+    draft_.cover_app = bosskey::boss_key::format_cover_apps(selected_selectors_);
     set_edit_text(edit_apps_, form_utils::to_wide(draft_.cover_app));
     page_ = Page::settings;
     sync_controls_to_page();
@@ -822,8 +758,19 @@ LRESULT CALLBACK BossKeySettingsForm::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, L
             return 0;
         }
         break;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        if (IsWindowVisible(hwnd) && (msg == WM_DISPLAYCHANGE || wp == SPI_SETWORKAREA)) {
+            const auto mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            RECT current{};
+            GetWindowRect(hwnd, &current);
+            self->fit_window(mon, form_utils::query_monitor_dpi(mon, hwnd), &current);
+        }
+        break;
     case WM_DPICHANGED:
-        self->on_dpi_changed(HIWORD(wp), reinterpret_cast<const RECT*>(lp));
+        if (const auto rect = reinterpret_cast<const RECT*>(lp)) {
+            self->fit_window(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), HIWORD(wp), rect);
+        }
         return 0;
     case WM_CLOSE:
         self->hide(true);

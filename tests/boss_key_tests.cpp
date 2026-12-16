@@ -32,6 +32,10 @@ int main() {
 
     for (int i = 1; i <= kLiveSceneCount; ++i) {
         const auto primary = static_cast<LiveSceneKind>(i);
+        std::set<LiveSceneKind> screens;
+        for (int screen = 0; screen < kLiveSceneCount; ++screen) {
+            assert(screens.insert(companion_live_scene(primary, screen)).second);
+        }
         const auto second = companion_live_scene(primary, 1);
         const auto third = companion_live_scene(primary, 2);
         assert(companion_live_scene(primary, 0) == primary);
@@ -154,9 +158,22 @@ int main() {
         assert(parse_game_pause_mode(99) == GamePauseMode::disabled);
     }
 
+    {
+        bosskey::IniDocument ini;
+        ini.parse("[BossKey]\nGamePauseMode=2oops\nCoverMode=0x3\nLiveScene=5.2\nFreezeProcess=1\n");
+        BossKeyConfig cfg;
+        cfg.load_from_ini(ini);
+        assert(cfg.game_pause_mode == GamePauseMode::disabled);
+        assert(cfg.cover_mode == CoverMode::hybrid && cfg.live_scene == LiveSceneKind::auto_cycle);
+    }
+
     // 2b. Protected & CoverApp process freeze filtering
     {
         assert(is_protected_freeze_process(""));
+        assert(!can_send_game_escape("NOTEPAD.exe", "other.exe", "custom"));
+        assert(!can_send_game_escape("editor.exe", "", "RichEditD2DPT"));
+        assert(!can_send_game_escape("work.exe", "work.exe", ""));
+        assert(can_send_game_escape("mock-game.exe", "", "MockGame"));
         assert(is_protected_freeze_process("explorer.exe"));
         assert(is_protected_freeze_process("DWM.EXE"));
         assert(is_protected_freeze_process("BossKey.exe"));
@@ -186,6 +203,15 @@ int main() {
         assert(extract_process_name("ahk_exe Code.exe") == "Code.exe");
         assert(extract_process_name("EXCEL.EXE") == "EXCEL.EXE");
         assert(extract_process_name("Visual Studio Code") == "");
+        for (auto selector : {"My Editor.exe", "ahk_exe My Editor.exe"}) {
+            assert(selector_matches_window(selector, "my editor.exe", "", ""));
+            assert(!can_freeze_process("My Editor.exe", selector));
+        }
+        assert(!selector_matches_window("ahk_exeFoo.exe", "Foo.exe", "", ""));
+#ifdef _WIN32
+        assert(selector_matches_window("звіт", "", "", "РІЧНИЙ ЗВІТ"));
+        assert(!can_freeze_process("МІЙ Редактор.exe", "ahk_exe Мій редактор.exe"));
+#endif
         assert(normalize_cover_selector("notepad.exe") == "ahk_exe notepad.exe");
         assert(normalize_cover_selector("ahk_exe notepad.exe") == "ahk_exe notepad.exe");
 
@@ -238,6 +264,13 @@ int main() {
         assert(guard.try_begin_toggle(2700, false));  // Past 400 ms of completion
         guard.end_toggle(false, 2710);
         assert(!guard.active());
+    }
+
+    for (const auto delta : {399u, 400u, 401u}) {
+        BossKeyToggleGuard guard;
+        assert(guard.try_begin_toggle(1000, false));
+        guard.end_toggle(true, 1650);
+        assert(guard.try_begin_toggle(1650 + delta, false) == (delta >= 400));
     }
 
     // 6. Presets catalog sanity

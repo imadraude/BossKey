@@ -1,5 +1,7 @@
 #include "bosskey/windows/workspaces.hpp"
 #include <cmath>
+#include <cerrno>
+#include <cwchar>
 #include <cwctype>
 
 namespace bosskey::win {
@@ -187,8 +189,20 @@ void LiveSceneSession::workspace_command(std::wstring_view command) {
         trigger_visual_pulse(0, row, -1, live_detail::kCyan, label(s,row) + L" reset");
     } else if (matches(command,L"inc") || matches(command,L"dec") || matches(command.substr(0,4),L"add ")) {
         const int before = workspace_value(row);
-        const int delta = matches(command,L"inc") ? 5 : (matches(command,L"dec") ? -5 : _wtoi(std::wstring(command.substr(4)).c_str()));
-        const int after = std::clamp(before + delta, low, high);
+        int delta = matches(command,L"inc") ? 5 : -5;
+        if (matches(command.substr(0,4),L"add ")) {
+            const std::wstring arg(command.substr(4));
+            wchar_t* end = nullptr;
+            errno = 0;
+            const long value = std::wcstol(arg.c_str(), &end, 10);
+            if (errno == ERANGE || end == arg.c_str() || end != arg.c_str() + arg.size()) {
+                push_console_line(L"Expected: add <integer>",live_detail::kAmber);
+                return;
+            }
+            delta = static_cast<int>(value);
+        }
+        const int after = static_cast<int>(std::clamp<long long>(
+            static_cast<long long>(before) + delta, low, high));
         desk_.values[row] = after;
         push_console_line(label(s,row)+L"  "+s.metric+L"   "+to_wstring(before)+L" -> "+to_wstring(after),live_detail::kGreen);
         trigger_visual_pulse(0, row, -1, live_detail::kGreen, label(s,row) + L": " + to_wstring(before) + L" -> " + to_wstring(after));

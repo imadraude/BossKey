@@ -69,6 +69,33 @@ public:
     }
 };
 
+struct DelayedAudio {
+    inline static std::atomic<int> mutes{}, restores{}, recovered{};
+    inline static std::atomic<bool> blocked{};
+    bool muted = false;
+    template<class Progress>
+    int mute(Progress publish) {
+        muted = true;
+        publish(saved_device_ids());
+        ++mutes;
+        return 0;
+    }
+    int restore() {
+        ++restores;
+        while (blocked.load()) Sleep(1);
+        muted = false;
+        return 0;
+    }
+    std::vector<std::wstring> saved_device_ids() const {
+        return muted ? std::vector<std::wstring>{L"live"} : std::vector<std::wstring>{};
+    }
+    static int unmute_device_ids(std::vector<std::wstring>& ids) {
+        recovered += static_cast<int>(ids.size());
+        ids.clear();
+        return 0;
+    }
+};
+
 class TestTransportOperation final : public Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::WinRt | Microsoft::WRL::InhibitRoOriginateError>,
     ABI::Windows::Foundation::IAsyncOperation<bool>, IAsyncInfo> {
@@ -99,7 +126,17 @@ int run_mock_game(const wchar_t* ready_name,
                   const wchar_t* quit_name) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
-    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        static bool reject_show = false;
+        if (msg == WM_APP + 2) {
+            reject_show = wp != 0;
+            return 1;
+        }
+        if (reject_show && msg == WM_WINDOWPOSCHANGING) {
+            reinterpret_cast<WINDOWPOS*>(lp)->flags &= ~SWP_SHOWWINDOW;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
     wc.hInstance = instance;
     wc.lpszClassName = L"BossKeyMockGame";
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
@@ -147,12 +184,12 @@ int run_mock_game(const wchar_t* ready_name,
         }
         if (!running) break;
 
-        const DWORD wait = MsgWaitForMultipleObjects(2, handles, FALSE, INFINITE, QS_ALLINPUT);
+        const DWORD wait = MsgWaitForMultipleObjects(2, handles, FALSE, 30000, QS_ALLINPUT);
         if (wait == WAIT_OBJECT_0) {
             ResetEvent(min_ev);
             ShowWindow(hwnd, SW_MINIMIZE);
             SetEvent(min_done_ev);
-        } else if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_FAILED) {
+        } else if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_FAILED || wait == WAIT_TIMEOUT) {
             running = false;
         }
     }
@@ -519,6 +556,17 @@ int check_cover_on_isolated_desktop() {
                 pump_until([&] { return !IsWindowVisible(game_window); },
                            std::chrono::milliseconds(1000));
 
+            const HWND original_cover = controller.primary_cover_hwnd();
+            assert(original_cover);
+            controller.set_capture_allowed(false);
+            DWORD affinity = 0;
+            const bool protected_ok = GetWindowDisplayAffinity(original_cover, &affinity) && affinity == 0x11;
+            assert(protected_ok || controller.capture_error());
+            controller.set_capture_allowed(true);
+            controller.on_display_change(instance, true);
+            assert(controller.primary_cover_hwnd() != original_cover);
+            assert(IsWindowVisible(controller.primary_cover_hwnd()) && !IsWindow(original_cover));
+            assert(!IsWindowVisible(game_window));
             // Simulate DXGI re-minimizing the game window and Explorer re-raising the taskbar.
             SetEvent(min_ev);
             const bool simulated_min = WaitForSingleObject(min_done_ev, 2000) == WAIT_OBJECT_0;
@@ -677,9 +725,18 @@ int check_cover_on_isolated_desktop() {
             const bool stayed_hidden_on_startup = wrote_rec && loaded.had_state && !loaded.session_busy &&
                 recovered_ctrl.has_pending_recovery() && !IsWindowVisible(game_window);
 
-            const auto explicit_restore = recovered_ctrl.force_restore();
-            const bool came_back = stayed_hidden_on_startup && explicit_restore.restored_count == 1 &&
-                pump_until([&] { return IsWindowVisible(game_window); }, std::chrono::milliseconds(1000)) &&
+            assert(SendMessageW(game_window, WM_APP + 2, 1, 0));
+            const auto denied = recovered_ctrl.force_restore();
+            assert(denied.restored_count == 0 && denied.window_restore_pending);
+            assert(!pump_until([&] { return IsWindowVisible(game_window) != FALSE; },
+                               std::chrono::milliseconds(100)));
+            assert(recovered_ctrl.settle_restore(true) && recovered_ctrl.has_pending_recovery());
+            assert(SendMessageW(game_window, WM_APP + 2, 0, 0));
+            assert(std::filesystem::exists(rec_path));
+            (void)recovered_ctrl.force_restore();
+            const bool came_back = stayed_hidden_on_startup &&
+                pump_until([&] { return !recovered_ctrl.settle_restore() && IsWindowVisible(game_window); },
+                           std::chrono::milliseconds(1000)) &&
                 !recovered_ctrl.has_pending_recovery() &&
                 !std::filesystem::exists(rec_path, rec_ec);
             regression_ok = came_back;
@@ -687,6 +744,70 @@ int check_cover_on_isolated_desktop() {
                 std::cerr << "Fail-closed crash recovery check failed.\n";
             }
             std::filesystem::remove(rec_path, rec_ec);
+        }
+
+        if (regression_ok) {
+            const auto file = std::filesystem::temp_directory_path() / (L"boss-exit-" + pid_str + L".ini");
+            bosskey::win::BossKeyController exiting;
+            bosskey::boss_key::BossKeyConfig cfg;
+            cfg.cover_mode = bosskey::boss_key::CoverMode::disabled;
+            cfg.mute_audio = cfg.pause_media = cfg.show_indicator = false;
+            exiting.set_config(cfg);
+            exiting.set_recovery_path(file);
+            assert(exiting.toggle(instance, true, true, game_window).now_active);
+            assert(pump_until([&]{ return !IsWindowVisible(game_window); }, std::chrono::milliseconds(1000)));
+            assert(SendMessageW(game_window, WM_APP + 2, 1, 0));
+            exiting.shutdown();
+            assert(!IsWindowVisible(game_window) && std::filesystem::exists(file));
+            assert(SendMessageW(game_window, WM_APP + 2, 0, 0));
+            bosskey::IniDocument doc;
+            assert(doc.load(file));
+            const auto raw = doc.get_string("Windows", "W0");
+            assert(!raw.empty());
+            using Manager = bosskey::win::BossWindowManager;
+            DWORD actual_pid = 0;
+            GetWindowThreadProcessId(game_window, &actual_pid);
+            const auto created = bosskey::win::win_detail::get_process_creation_time(actual_pid);
+            assert(Manager::identify({game_window, actual_pid, 0}) == Manager::Identity::unknown);
+            assert(Manager::identify({game_window, actual_pid, created + 1}) == Manager::Identity::replaced);
+            assert(Manager::identify({game_window, actual_pid, created}) == Manager::Identity::original);
+            doc.set_string("Windows", "W0", "1,1,0,1");
+            for (int i = 1; i < 256; ++i) doc.set_string("Windows", "W" + std::to_string(i), "1,1,0,1");
+            doc.set_int("Windows", "Count", 257);
+            doc.set_string("Windows", "W256", raw);
+            assert(doc.save(file));
+            bosskey::win::BossKeyController restarted;
+            restarted.set_recovery_path(file);
+            assert(restarted.load_pending_recovery().had_state && !IsWindowVisible(game_window));
+            (void)restarted.force_restore();
+            assert(pump_until([&]{ return !restarted.settle_restore() && IsWindowVisible(game_window); },
+                              std::chrono::milliseconds(1000)));
+            assert(!std::filesystem::exists(file));
+
+            std::ofstream(file, std::ios::binary).write("\xff\xfe[", 3);
+            bosskey::win::BossKeyController damaged;
+            damaged.set_recovery_path(file);
+            assert(!damaged.load_pending_recovery().had_state);
+            damaged.shutdown();
+            assert(std::filesystem::file_size(file) == 3);
+            std::filesystem::remove(file);
+
+            // Make the temporary destination unavailable without filling the user's disk.
+            auto blocked = file;
+            blocked += L".tmp";
+            assert(std::filesystem::create_directory(blocked));
+            bosskey::win::BossKeyController no_disk;
+            cfg.game_pause_mode = bosskey::boss_key::GamePauseMode::freeze_process;
+            no_disk.set_config(cfg);
+            no_disk.set_recovery_path(file);
+            assert(no_disk.toggle(instance, true, true, game_window).now_active);
+            assert(no_disk.recovery_error() && !no_disk.has_frozen_process());
+            no_disk.settle_active(instance, true);
+            assert(!no_disk.has_frozen_process());
+            assert(std::filesystem::remove(blocked));
+            no_disk.shutdown();
+            assert(pump_until([&] { return IsWindowVisible(game_window) != FALSE; }, std::chrono::milliseconds(1000)));
+            assert(!std::filesystem::exists(file));
         }
 
         // Regression test: fail-closed WM_ENDSESSION teardown must not expose hidden windows or drop cover.
@@ -698,6 +819,8 @@ int check_cover_on_isolated_desktop() {
             cfg.pause_media = false;
             cfg.show_indicator = false;
             endsession_ctrl.set_config(cfg);
+            const auto end_path = std::filesystem::temp_directory_path() / (L"boss-endsession-" + pid_str + L".ini");
+            endsession_ctrl.set_recovery_path(end_path);
 
             const auto act = endsession_ctrl.toggle(instance, true, true, game_window);
             const bool hid = act.toggled && act.now_active &&
@@ -710,9 +833,14 @@ int check_cover_on_isolated_desktop() {
                 std::cerr << "shutdown_for_endsession exposed hidden window or hid cover.\n";
                 regression_ok = false;
             }
-            // Clean up game_window visibility for subsequent tests
-            ShowWindowAsync(game_window, SW_SHOWNOACTIVATE);
-            (void)pump_until([&] { return IsWindowVisible(game_window); }, std::chrono::milliseconds(1000));
+            assert(std::filesystem::exists(end_path));
+            bosskey::win::BossKeyController after_logoff;
+            after_logoff.set_recovery_path(end_path);
+            assert(after_logoff.load_pending_recovery().had_state && !IsWindowVisible(game_window));
+            (void)after_logoff.force_restore();
+            assert(pump_until([&] { return !after_logoff.settle_restore() && IsWindowVisible(game_window); },
+                              std::chrono::milliseconds(1000)));
+            assert(!std::filesystem::exists(end_path));
         }
 
         // Integration test: hard pause (FreezeProcess) freezes via JobObjectFreezeInformation
@@ -767,6 +895,21 @@ int check_cover_on_isolated_desktop() {
                            std::chrono::milliseconds(1000));
             freeze_ctrl.shutdown();
 
+            // A failed journal write must prevent the NT fallback from suspending anything.
+            {
+                bosskey::win::BossProcessFreezer guarded;
+                bool called = false;
+                const auto rejected = guarded.suspend_process(gpid, "", false, gct, [&](auto entry) {
+                    called = true;
+                    assert(entry.pid == gpid && entry.process_creation_time == gct);
+                    return false;
+                });
+                assert(called && rejected == bosskey::win::BossProcessFreezer::SuspendStatus::failed);
+                assert(!guarded.has_frozen());
+                assert(guarded.suspend_process(gpid, "", false, gct + 1) ==
+                       bosskey::win::BossProcessFreezer::SuspendStatus::failed);
+                assert(!guarded.has_frozen());
+            }
             // Direct Job Freeze reuse check: repeated freeze/resume reuses the single Job Object.
             bool job_reuse_ok = false;
             if (window_back) {
@@ -887,10 +1030,38 @@ int check_cover_on_isolated_desktop() {
 
             bool smart_zorder_ok = false;
             if (work_hwnd) {
+                ShowWindow(topmost_taskbar, SW_HIDE);
                 // Unauthorized pre-existing background window must remain below cover.
                 controller.on_foreground_changed(behind_window, instance, true, false);
                 const bool behind_blocked = is_above_in_zorder(cover_hwnd, behind_window);
 
+                // Keyboard launch without a taskbar click or a shell interaction hint.
+                (void)pump_until([] { return false; }, std::chrono::milliseconds(420));
+                SetWindowPos(work_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // An unrelated non-activating popup above the work window must not veto it.
+                const HWND popup = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    L"STATIC", L"Overlay", WS_POPUP, 40, 40, 200, 70, nullptr, nullptr, instance, nullptr);
+                assert(popup && SetWindowPos(popup, HWND_TOP, 40, 40, 200, 70, SWP_SHOWWINDOW | SWP_NOACTIVATE));
+                const UINT keep_rect = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+                assert(SetWindowPos(work_hwnd, popup, 0, 0, 0, 0, keep_rect));
+                assert(SetWindowPos(behind_window, work_hwnd, 0, 0, 0, 0, keep_rect));
+                assert(is_above_in_zorder(popup, work_hwnd));
+                controller.on_foreground_changed(work_hwnd, instance, true, false);
+                controller.settle_active(instance, true, false, false);
+                assert(is_above_in_zorder(work_hwnd, cover_hwnd));
+                assert(is_above_in_zorder(cover_hwnd, behind_window));
+                assert(!IsWindowVisible(game_window));
+
+                DestroyWindow(popup);
+                // Simulate the WM_ACTIVATE delivered when switching back without
+                // a click. This desktop is isolated from the user's input queue.
+                SetFocus(nullptr);
+                SendMessageW(cover_hwnd, WM_ACTIVATE, WA_ACTIVE, reinterpret_cast<LPARAM>(work_hwnd));
+                assert(GetFocus() == cover_hwnd);
+                ValidateRect(cover_hwnd, nullptr);
+                SendMessageW(GetFocus(), WM_CHAR, L'x', 1);
+                assert(GetUpdateRect(cover_hwnd, nullptr, FALSE));
+                assert(!IsWindowVisible(game_window));
                 // User clicks a minimized window on Taskbar -> foreground event arrives while iconic,
                 // then window unminimizes to top of Z-order and must appear ABOVE the cover via on_window_restored().
                 ShowWindow(work_hwnd, SW_MINIMIZE);
@@ -906,6 +1077,11 @@ int check_cover_on_isolated_desktop() {
                 const bool cover_still_visible = IsWindowVisible(cover_hwnd) != FALSE;
                 const bool cover_still_above_behind = is_above_in_zorder(cover_hwnd, behind_window);
                 const bool game_still_hidden = !IsWindowVisible(game_window);
+                // Bury the allowed window under an ordinary unrelated one.
+                SetWindowPos(work_hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                const bool buried = is_above_in_zorder(behind_window, work_hwnd);
+                controller.settle_active(instance, true, false, true);
+                const bool blocked_again = is_above_in_zorder(cover_hwnd, behind_window);
 
                 // Once user closes work_hwnd, cover automatically returns to TOPMOST.
                 SetEvent(wquit_ev);
@@ -916,13 +1092,14 @@ int check_cover_on_isolated_desktop() {
                     is_above_in_zorder(cover_hwnd, behind_window);
 
                 smart_zorder_ok = behind_blocked && work_above_cover && cover_still_visible &&
-                    cover_still_above_behind && game_still_hidden && back_to_topmost;
+                    cover_still_above_behind && game_still_hidden && buried && blocked_again && back_to_topmost;
                 if (!smart_zorder_ok) {
                     std::cerr << "Smart cover z-order details: behind_blocked=" << behind_blocked
                               << " work_above_cover=" << work_above_cover
                               << " cover_still_visible=" << cover_still_visible
                               << " cover_still_above_behind=" << cover_still_above_behind
                               << " game_still_hidden=" << game_still_hidden
+                              << " buried=" << buried << " blocked_again=" << blocked_again
                               << " back_to_topmost=" << back_to_topmost << '\n';
                 }
             }
@@ -978,13 +1155,28 @@ int check_cover_on_isolated_desktop() {
                     saved_cfg = cfg;
                 },
                 [] {});
+            std::ofstream(form_ini) << "[BossKey]\nCoverApp=ahk_exe notepad.exe, ahk_exe Code.exe\n";
             form.show(nullptr, form_ini, exe, true);
             const HWND form_hwnd = form.hwnd();
             bool click_ok = false;
             if (form_hwnd && form.is_visible()) {
                 RedrawWindow(form_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-                const UINT dpi = bosskey::win::query_monitor_dpi(
-                    MonitorFromWindow(form_hwnd, MONITOR_DEFAULTTONEAREST), form_hwnd);
+                const auto mon_form = MonitorFromWindow(form_hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO info{};
+                info.cbSize = sizeof(info);
+                assert(GetMonitorInfoW(mon_form, &info));
+                using Form = bosskey::ui::win::BossKeySettingsForm;
+                const UINT dpi = Form::fitted_dpi(bosskey::win::query_monitor_dpi(mon_form, form_hwnd),
+                    info.rcWork.right - info.rcWork.left, info.rcWork.bottom - info.rcWork.top);
+                assert(Form::fitted_dpi(120, 1366, 728) == 100);
+                assert(Form::fitted_dpi(144, 1920, 1040) == 144);
+                for (UINT scale_dpi : {96u, 120u, 144u, 168u, 192u}) {
+                    for (const int height : {540, 728, 900, 1040, 1440}) {
+                        const auto fitted = Form::fitted_dpi(scale_dpi, 1024, height);
+                        assert(fitted > 0 && fitted <= scale_dpi);
+                        assert(Form::kBaseW * fitted / 96 <= 1000 && Form::kBaseH * fitted / 96 <= height - 24);
+                    }
+                }
                 const float scale = static_cast<float>(dpi) / 96.0f;
                 auto click_dip = [&](float lx, float ly) {
                     const LPARAM lp = MAKELPARAM(
@@ -993,6 +1185,12 @@ int check_cover_on_isolated_desktop() {
                     SendMessageW(form_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
                     SendMessageW(form_hwnd, WM_LBUTTONUP, 0, lp);
                 };
+                RECT bounds{};
+                GetClientRect(form_hwnd, &bounds);
+                click_dip(bounds.right / scale - 82.0f, 232.0f);
+                RedrawWindow(form_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                click_dip(120.0f, bounds.bottom / scale - 37.0f);
+                RedrawWindow(form_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
                 // Select "Клавіша Esc" then "Заморозка" segment in y = 518..540
                 click_dip(342.0f, 529.0f);
                 click_dip(489.0f, 529.0f);
@@ -1003,7 +1201,7 @@ int check_cover_on_isolated_desktop() {
                 click_dip(120.0f, dip_h - 73.0f);
 
                 bosskey::IniDocument check_ini;
-                click_ok = saved_called &&
+                click_ok = saved_called && saved_cfg.cover_app == "ahk_exe notepad.exe, ahk_exe Code.exe" &&
                     saved_cfg.game_pause_mode == bosskey::boss_key::GamePauseMode::freeze_process &&
                     !form.is_visible() &&
                     check_ini.load(form_ini) &&
@@ -1050,6 +1248,10 @@ int check_cover_on_isolated_desktop() {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _MSC_VER
+    // Never display an assertion dialog on an invisible test desktop.
+    _set_error_mode(_OUT_TO_STDERR);
+#endif
     if (argc == 2 && std::string_view(argv[1]) == "--isolated-cover") {
         return check_cover_on_isolated_desktop();
     }
@@ -1059,6 +1261,17 @@ int main(int argc, char** argv) {
         const auto min_done_w = bosskey::win::to_wide(argv[4]);
         const auto quit_w = bosskey::win::to_wide(argv[5]);
         return run_mock_game(ready_w.c_str(), min_w.c_str(), min_done_w.c_str(), quit_w.c_str());
+    }
+    {
+        bosskey::win::LiveSceneSession scene;
+        scene.set_scene(bosskey::boss_key::LiveSceneKind::winbox, 0);
+        scene.workspace_command(L"set 7");
+        scene.workspace_command(L"add 2147483647");
+        assert(scene.workspace_value(0) == 99999);
+        scene.workspace_command(L"add -3foo");
+        assert(scene.workspace_value(0) == 99999);
+        scene.workspace_command(L"add -2147483648");
+        assert(scene.workspace_value(0) == 0);
     }
     // Demo typing starts enabled and runs the scene's suggested command.
     {
@@ -1853,6 +2066,16 @@ int main(int argc, char** argv) {
         assert(!d.trigger);
         d = hotkeys.handle(VK_LCONTROL, false, true, true, false, false, false);
         assert(!d.trigger);
+        (void)hotkeys.handle(VK_DELETE, false, true, false, false, false, false);
+        (void)hotkeys.handle('X', true, false, false, false, false, false, 1000);
+        hotkeys.reconcile_held_keys(VK_LCONTROL, 2499, [](int) { return false; });
+        hotkeys.reconcile_held_keys(VK_LCONTROL, 2500, [](int key) { return key == 'X'; });
+        (void)hotkeys.handle(VK_LCONTROL, true, false, false, false, false, false);
+        (void)hotkeys.handle(VK_LMENU, true, false, true, false, false, false);
+        assert(!hotkeys.handle(VK_LMENU, false, true, true, true, false, false).trigger);
+        (void)hotkeys.handle(VK_LCONTROL, false, true, true, false, false, false);
+        // Simulate a missed release on a secure desktop.
+        hotkeys.reconcile_held_keys(VK_LCONTROL, 2501, [](int) { return false; });
         // Pure Ctrl+Alt tap (no intervening key) DOES reveal on release.
         d = hotkeys.handle(VK_LCONTROL, true, false, false, false, false, false);
         assert(!d.trigger);
@@ -1910,6 +2133,10 @@ int main(int argc, char** argv) {
             const HGDIOBJ prev_bmp = SelectObject(mem_dc, mem_bmp);
             const RECT r{0, 0, 64, 48};
             assert(bosskey::win::cover_detail::next_user_scene_slot(cap_dir) == 1);
+            const auto orphan = cap_dir / L"user_scene_01_2.png";
+            std::ofstream(orphan) << "existing";
+            assert(bosskey::win::cover_detail::next_user_scene_slot(cap_dir) == 2);
+            std::filesystem::remove(orphan);
             const auto p1 = cap_dir / L"user_scene_01.png";
             assert(bosskey::win::cover_detail::capture_dc_rect_to_png(mem_dc, r, p1));
             assert(std::filesystem::is_regular_file(p1, ec) && std::filesystem::file_size(p1, ec) > 0);
@@ -1946,6 +2173,16 @@ int main(int argc, char** argv) {
                 std::cerr << "An invalid custom image did not fall back to an interactive scene.\n";
                 return 1;
             }
+            std::filesystem::copy_file(cap_dir / L"user_scene_01.png", invalid_image,
+                                       std::filesystem::copy_options::overwrite_existing);
+            assert(overlay.prepare(instance, invalid_image, true, CoverStyle::custom_image) && !overlay.is_live());
+            std::filesystem::remove(invalid_image);
+            assert(overlay.prepare(instance, invalid_image, true, CoverStyle::custom_image) && overlay.is_live());
+            bosskey::boss_key::BossKeyConfig cfg;
+            cfg.cover_image_path = "\xff.png";
+            assert(cfg.image_path().empty());
+            cfg.cover_style = CoverStyle::custom_image;
+            assert(cfg.image_path().empty());
         }
         std::filesystem::remove_all(cap_dir, ec);
     }
@@ -2035,6 +2272,37 @@ int main(int argc, char** argv) {
             assert(flaky_vol->last_mute == FALSE);
         }
 
+        {
+            auto mic = Microsoft::WRL::Make<MockAudioEndpointVolume>();
+            auto dev = Microsoft::WRL::Make<MockAudioDevice>();
+            assert(audio.mute_endpoint(dev, mic, L"mic") && audio.saved_count() == 0);
+            mic->last_mute = FALSE;
+            assert(audio.mute_endpoint(dev, mic, L"mic") && mic->last_mute);
+            auto reconnected = Microsoft::WRL::Make<MockAudioEndpointVolume>();
+            reconnected->last_mute = FALSE;
+            assert(audio.mute_endpoint(dev, reconnected, L"mic") && reconnected->last_mute);
+            assert(audio.saved_count() == 1 && audio.restore() == 0);
+            assert(!reconnected->last_mute && mic->set_mute_calls == 1);
+        }
+        {
+            bosskey::win::AsyncAudioWorker<DelayedAudio> worker;
+            worker.mute_async();
+            assert(pump_until([] { return DelayedAudio::mutes.load() >= 2; }, std::chrono::milliseconds(3200)));
+            worker.restore_async({L"live", L"disk", L"disk"});
+            assert(worker.finish_pending());
+            assert(!worker.has_saved() && DelayedAudio::recovered == 1);
+        }
+        {
+            DelayedAudio::blocked = true;
+            bosskey::win::AsyncAudioWorker<DelayedAudio> worker;
+            worker.mute_async();
+            worker.restore_async({L"pending"});
+            assert(pump_until([] { return DelayedAudio::restores.load() >= 2; }, std::chrono::milliseconds(1000)));
+            assert(!worker.finish_pending(30));
+            assert(worker.saved_device_ids().size() == 2);
+        }
+        DelayedAudio::blocked = false;
+        assert(pump_until([] { return DelayedAudio::recovered.load() == 2; }, std::chrono::milliseconds(1000)));
         bosskey::win::BossMediaController media;
         assert(media.paused_count() == 0);
         assert(media.restore_media() == 0);
@@ -2118,6 +2386,33 @@ int main(int argc, char** argv) {
             kb.VKey = vk;
             return kb;
         };
+
+        {
+            bosskey::win::BossHotkeys multi;
+            multi.set_require_clean_chord_release(true);
+            int keyboard1 = 1, keyboard2 = 2;
+            auto key = [&](HANDLE device, USHORT vk, bool down) {
+                RAWINPUT raw{};
+                raw.header.dwType = RIM_TYPEKEYBOARD;
+                raw.header.hDevice = device;
+                raw.data.keyboard = mk_raw(0, down ? 0 : RI_KEY_BREAK, vk);
+                return multi.handle_raw_input(raw).decision.trigger;
+            };
+            auto chord = [&](HANDLE ctrl, HANDLE alt) {
+                assert(!key(ctrl, VK_CONTROL, true));
+                assert(!key(alt, VK_MENU, true));
+                const bool reveal = key(alt, VK_MENU, false);
+                assert(!key(ctrl, VK_CONTROL, false));
+                return reveal;
+            };
+            assert(!chord(&keyboard1, &keyboard2));
+            assert(!key(&keyboard1, 'X', true));
+            assert(!key(&keyboard2, 'X', true));
+            assert(!key(&keyboard1, 'X', false));
+            assert(!chord(&keyboard1, &keyboard1));
+            multi.remove_device(&keyboard2);
+            assert(chord(&keyboard1, &keyboard1));
+        }
 
         // Injected events (hDevice == nullptr) must be ignored
         auto rr = rhk.handle_raw_keyboard_with_os(mk_raw(0x1D, 0, VK_CONTROL), false, true, false, false, false, false, false, 1000);

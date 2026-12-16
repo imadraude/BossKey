@@ -22,6 +22,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -30,11 +31,32 @@
 #include <string>
 #include <type_traits>
 #include <unordered_set>
+#include <array>
 #include <vector>
 
 namespace bosskey::win {
 
 namespace cover_detail {
+
+[[nodiscard]] inline bool is_dwm_cloaked(HWND hwnd) noexcept {
+    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    static const DwmGetWindowAttributeFn fn = []() -> DwmGetWindowAttributeFn {
+        if (const HMODULE mod = LoadLibraryW(L"dwmapi.dll")) {
+            return std::bit_cast<DwmGetWindowAttributeFn>(GetProcAddress(mod, "DwmGetWindowAttribute"));
+        }
+        return nullptr;
+    }();
+    if (!fn) return false;
+    DWORD cloaked = 0;
+    return SUCCEEDED(fn(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+inline bool apply_affinity(HWND hwnd, bool allow_capture) noexcept {
+    const DWORD desired = allow_capture ? 0u : 0x11u;
+    DWORD actual = 0;
+    return hwnd && SetWindowDisplayAffinity(hwnd, desired) &&
+           GetWindowDisplayAffinity(hwnd, &actual) && actual == desired;
+}
 
 struct MonitorRect {
     RECT rect{};
@@ -163,6 +185,8 @@ inline BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC, LPRECT, LPARAM lp)
             name == L"MultitaskingViewFrame" ||
             name == L"TaskListThumbnailWnd" ||
             name == L"TaskListOverlayWnd" ||
+            name == L"UAC Input Indicator" ||
+            name == L"UAC_InputIndicatorOverlayWnd" ||
             name == L"ForegroundStaging") {
             return true;
         }
@@ -360,13 +384,26 @@ inline bool present_cover_bitmap(HWND hwnd, const RECT& rect, HBITMAP bitmap) no
 }
 
 [[nodiscard]] inline int next_user_scene_slot(const std::filesystem::path& output_dir) {
-    for (int slot = 1; slot <= 999; ++slot) {
-        wchar_t name[32]{};
-        std::swprintf(name, std::size(name), L"user_scene_%02d.png", slot);
-        std::error_code exists_ec;
-        if (!std::filesystem::exists(output_dir / name, exists_ec)) return slot;
+    // Even an orphaned secondary image reserves its whole set.
+    std::array<bool, 1000> used{};
+    std::error_code ec;
+    std::filesystem::directory_iterator it(output_dir, ec);
+    for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto name = it->path().filename().wstring();
+        constexpr std::wstring_view prefix = L"user_scene_";
+        if (_wcsnicmp(name.c_str(), prefix.data(), prefix.size()) != 0 ||
+            name.size() < prefix.size() + 6 || _wcsicmp(name.c_str() + name.size() - 4, L".png")) continue;
+        const auto first = name.c_str() + prefix.size();
+        wchar_t* end = nullptr;
+        const long slot = std::wcstol(first, &end, 10);
+        if (slot > 0 && slot < 1000 && (end == name.c_str() + name.size() - 4 || *end == L'_'))
+            used[static_cast<std::size_t>(slot)] = true;
     }
-    return 1;
+    if (ec) return 0;
+    for (int slot = 1; slot <= 999; ++slot) {
+        if (!used[slot]) return slot;
+    }
+    return 0;
 }
 
 [[nodiscard]] inline bool capture_dc_rect_to_png(
@@ -450,6 +487,7 @@ struct CapturedWorkspaceScene {
     if (monitors.empty()) return std::nullopt;
 
     const int slot = cover_detail::next_user_scene_slot(output_dir);
+    if (!slot) return std::nullopt;
     std::filesystem::path primary_path;
     HDC screen_dc = GetDC(nullptr);
     if (!screen_dc) return std::nullopt;
@@ -467,11 +505,19 @@ struct CapturedWorkspaceScene {
         const std::filesystem::path target_path = output_dir / fname;
         if (i == 0) primary_path = target_path;
 
+        // Reserve the destination atomically, including secondary files.
+        const HANDLE reserved = CreateFileW(target_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (reserved == INVALID_HANDLE_VALUE) {
+            all_saved = false;
+            break;
+        }
+        CloseHandle(reserved);
+        saved_files.push_back(target_path);
         if (!cover_detail::capture_dc_rect_to_png(screen_dc, monitors[i].rect, target_path)) {
             all_saved = false;
             break;
         }
-        saved_files.push_back(target_path);
     }
 
     ReleaseDC(nullptr, screen_dc);
@@ -510,6 +556,14 @@ public:
     [[nodiscard]] std::size_t monitor_count() const noexcept { return windows_.size(); }
     [[nodiscard]] HWND primary_hwnd() const noexcept { return windows_.empty() ? nullptr : windows_.front().hwnd; }
 
+    [[nodiscard]] bool has_yielded_window() const noexcept {
+        return std::ranges::any_of(windows_, [](const auto& win) { return win.yielded; });
+    }
+
+    [[nodiscard]] bool focus_return_pending() const noexcept {
+        return focus_return_until_ && GetTickCount64() < focus_return_until_;
+    }
+
     [[nodiscard]] bool owns(HWND hwnd) const noexcept {
         if (!hwnd) return false;
         for (const auto& win : windows_) {
@@ -520,10 +574,18 @@ public:
 
     void set_capture_allowed(bool allow_capture) noexcept {
         allow_capture_ = allow_capture;
-        const DWORD affinity = allow_capture ? 0u : 0x11u;
-        for (const auto& win : windows_) {
-            if (win.hwnd) (void)SetWindowDisplayAffinity(win.hwnd, affinity);
-        }
+        for (auto& win : windows_)
+            win.affinity_ok = cover_detail::apply_affinity(win.hwnd, allow_capture);
+    }
+
+    [[nodiscard]] bool affinity_error() const noexcept {
+        return std::ranges::any_of(windows_, [](const auto& w) { return !w.affinity_ok; });
+    }
+
+    [[nodiscard]] bool display_error() const noexcept {
+        return rebuild_failed_ || std::ranges::any_of(windows_, [](const auto& w) {
+            return w.render_failed;
+        });
     }
 
     bool prepare(HINSTANCE instance,
@@ -535,7 +597,8 @@ public:
         const auto image = style == boss_key::CoverStyle::custom_image
             ? configured_image : std::filesystem::path{};
         if (image == configured_image_ && live_scene == configured_live_scene_ &&
-            windows_intact_for_current_monitors()) {
+            windows_intact_for_current_monitors() &&
+            (image.empty() || (!is_live() && image_files_ == image_files(image, windows_.size())))) {
             return true;
         }
 
@@ -586,6 +649,7 @@ public:
         }
         live_timer_interval_ms_ = 0u;
         active_ = false;
+        focus_return_until_ = 0;
         internal_hide_ = false;
         advance_live_scenes_while_hidden();
     }
@@ -598,67 +662,62 @@ public:
         return false;
     }
 
-    // Keeps each cover window strictly above unauthorized background windows while allowing
-    // explicitly authorized user-launched apps (and Start/Taskbar on primary) to appear on top.
-    void sync_zorder_for_allowed(const std::unordered_set<DWORD>& allowed_pids,
-                                 bool force_raise_unyielded = false) noexcept {
-        if (!active_ || windows_.empty()) return;
-        const DWORD self_pid = GetCurrentProcessId();
-
+    // An overlay or popup can precede the foreground app in the Z order.
+    // Place the cover relative to the selected app, never to that overlay.
+    void sync_zorder_for_allowed(const std::unordered_set<DWORD>& allowed, HWND foreground) noexcept {
+        if (!active_) return;
+        const bool was_working = has_yielded_window();
         for (auto& win : windows_) {
             if (!win.hwnd || !IsWindow(win.hwnd)) continue;
-
-            HWND lowest_allowed = nullptr;
-            if (!allowed_pids.empty()) {
+            if (foreground == win.hwnd && is_live()) {
+                if (win.yielded || needs_topmost_raise_for(win)) raise_window_topmost(win);
+                win.yielded = false;
+                continue;
+            }
+            HWND lowest = nullptr;
+            bool blocked = false;
+            if (!allowed.empty()) {
                 for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
-                    if (w == win.hwnd || !IsWindowVisible(w) || IsIconic(w)) continue;
-                    if (cover_detail::is_shell_desktop_or_tray(w)) continue;
+                    if (owns(w) || !IsWindowVisible(w) || IsIconic(w)) continue;
+                    RECT rc{}, overlap{};
+                    if (!GetWindowRect(w, &rc) || !IntersectRect(&overlap, &rc, &win.rect) ||
+                        rc.right - rc.left <= 10 || rc.bottom - rc.top <= 10) continue;
+                    if (cover_detail::is_shell_desktop_or_tray(w) || cover_detail::is_dwm_cloaked(w)) continue;
                     DWORD pid = 0;
-                    (void)GetWindowThreadProcessId(w, &pid);
-                    if (!pid || pid == self_pid || !allowed_pids.contains(pid)) continue;
-                    RECT rc{};
-                    if (!GetWindowRect(w, &rc) || (rc.right - rc.left) <= 10 || (rc.bottom - rc.top) <= 10) {
+                    GetWindowThreadProcessId(w, &pid);
+                    if (allowed.contains(pid)) {
+                        if (!blocked || w == foreground) lowest = w;
+                        if (blocked && w == foreground) break;
                         continue;
                     }
-                    RECT overlap{};
-                    if (IntersectRect(&overlap, &rc, &win.rect)) {
-                        lowest_allowed = w;
-                    }
+                    const auto style = GetWindowLongPtrW(w, GWL_EXSTYLE);
+                    if (style & (WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) continue;
+                    if (cover_detail::is_shell_ui_window(w)) continue;
+                    // Do not expose a buried, inactive app through an unrelated window.
+                    if (lowest) break;
+                    blocked = true;
                 }
             }
-
-            if (lowest_allowed) {
-                const bool is_topmost = (GetWindowLongPtrW(win.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-                const bool already_directly_below = !is_topmost &&
-                    IsWindowVisible(win.hwnd) &&
-                    GetWindow(lowest_allowed, GW_HWNDNEXT) == win.hwnd;
-                if (!already_directly_below) {
-                    if (is_topmost) {
-                        if (!win.primary) {
-                            cover_detail::mark_window_fullscreen(win.hwnd, false);
-                        }
-                        SetWindowPos(win.hwnd, HWND_NOTOPMOST,
-                                     win.rect.left, win.rect.top,
-                                     win.rect.right - win.rect.left,
-                                     win.rect.bottom - win.rect.top,
-                                     SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                    }
-                    SetWindowPos(win.hwnd, lowest_allowed,
-                                 win.rect.left, win.rect.top,
-                                 win.rect.right - win.rect.left,
-                                 win.rect.bottom - win.rect.top,
-                                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                }
-                win.yielded = true;
-            } else {
-                const bool was_yielded = win.yielded;
-                win.yielded = false;
-                (void)force_raise_unyielded;
-                if (was_yielded || needs_topmost_raise_for(win)) {
-                    raise_window_topmost(win);
+            if (lowest) {
+                const bool topmost = (GetWindowLongPtrW(win.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+                if (topmost && !win.primary) cover_detail::mark_window_fullscreen(win.hwnd, false);
+                const auto place = [&](HWND after) {
+                    return SetWindowPos(win.hwnd, after, win.rect.left, win.rect.top,
+                        win.rect.right - win.rect.left, win.rect.bottom - win.rect.top,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE) != FALSE;
+                };
+                if ((!topmost || place(HWND_NOTOPMOST)) &&
+                    (GetWindow(lowest, GW_HWNDNEXT) == win.hwnd || place(lowest))) {
+                    win.yielded = true;
+                    continue;
                 }
             }
+            const bool was_yielded = win.yielded;
+            win.yielded = false;
+            if (was_yielded || needs_topmost_raise_for(win)) raise_window_topmost(win);
         }
+        if (has_yielded_window() || owns(foreground)) focus_return_until_ = 0;
+        else if (was_working) focus_return_until_ = GetTickCount64() + 1800;
     }
 
     void raise_topmost() noexcept {
@@ -671,14 +730,15 @@ public:
 
     void ensure_monitor_geometry(HINSTANCE instance) {
         if (!active_) return;
-        if (!windows_intact_for_current_monitors() || !covers_visible()) {
+        if (!windows_intact_for_current_monitors() || !covers_visible() ||
+            (display_error() && GetTickCount64() - last_rebuild_ms_ >= 3000)) {
             on_display_change(instance);
         }
     }
 
     void on_display_change(HINSTANCE instance) {
         if (windows_.empty()) return;
-        (void)rebuild_windows(instance);
+        rebuild_failed_ = !rebuild_windows(instance);
     }
 
     void destroy() noexcept {
@@ -701,6 +761,8 @@ private:
         bool yielded = false;
         bool is_live = false;
         bool tracking_leave = false;
+        bool affinity_ok = true;
+        bool render_failed = false;
         std::unique_ptr<LiveSceneSession> live;
     };
 
@@ -810,29 +872,68 @@ private:
             if (!windows_[i].hwnd || !IsWindow(windows_[i].hwnd)) return false;
             const RECT& a = monitors[i].rect;
             const RECT& b = windows_[i].rect;
-            if (a.left != b.left || a.top != b.top ||
-                a.right != b.right || a.bottom != b.bottom) {
+            RECT actual{};
+            if (!EqualRect(&a, &b) || monitors[i].primary != windows_[i].primary ||
+                (active_ && (!GetWindowRect(windows_[i].hwnd, &actual) || !EqualRect(&actual, &b)))) {
                 return false;
             }
         }
         return true;
     }
 
+    struct ImageFile {
+        std::filesystem::path path;
+        std::filesystem::file_time_type modified;
+        std::uintmax_t size;
+        bool operator==(const ImageFile&) const = default;
+    };
+
+    static std::vector<ImageFile> image_files(const std::filesystem::path& base, std::size_t count) {
+        std::vector<ImageFile> files;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto file = boss_key::monitor_cover_image(base, i);
+            std::error_code ec;
+            const auto modified = std::filesystem::last_write_time(file, ec);
+            if (ec) return {};
+            const auto size = std::filesystem::file_size(file, ec);
+            if (ec) return {};
+            files.push_back({file, modified, size});
+        }
+        return files;
+    }
+
     bool rebuild_windows(HINSTANCE instance) {
+        last_rebuild_ms_ = GetTickCount64();
         std::vector<WindowEntry> replacement;
-        bool use_live = is_live();
+        const auto previous_style = cover_style_;
+        bool use_live = configured_image_.empty();
         if (!use_live && !build_image_windows(instance, replacement)) {
             select_live_scene();
             use_live = true;
         }
         if (use_live && !build_live_windows(instance, replacement)) return false;
+        if (use_live) image_files_.clear();
         cover_style_ = use_live ? boss_key::CoverStyle::live : boss_key::CoverStyle::custom_image;
         const bool was_active = active_;
         std::vector<WindowEntry> old_windows;
         old_windows.swap(windows_);
         windows_.swap(replacement);
         // Show the newly built covers before destroying the old ones to avoid any exposure gap.
-        if (was_active) show_windows();
+        if (was_active) {
+            show_windows();
+            if (!covers_visible()) {
+                // Preserve the last usable covers if Windows rejected a replacement.
+                windows_.swap(old_windows);
+                cover_style_ = previous_style;
+                image_files_.clear();
+                internal_hide_ = true;
+                destroy_set(old_windows);
+                internal_hide_ = false;
+                show_windows();
+                return false;
+            }
+        }
+        rebuild_failed_ = false;
         internal_hide_ = true;
         for (auto& win : old_windows) {
             if (win.live) win.live->destroy();
@@ -877,18 +978,16 @@ private:
                 destroy_set(windows);
                 return false;
             }
-            if (!allow_capture_) {
-                (void)SetWindowDisplayAffinity(hwnd, 0x11);
-            }
             auto session = std::make_unique<LiveSceneSession>();
             const auto mon_scene = boss_key::companion_live_scene(current_live_scene_, i);
             if (!session->initialize(hwnd, w, h, mon_scene, i, live_variant_ + static_cast<int>(i), live_queue_.layout(mon_scene))) {
-                DestroyWindow(hwnd);
-                destroy_set(windows);
-                return false;
+                // Keep an opaque GDI surface even without Direct2D or DirectWrite.
+                session.reset();
             }
             WindowEntry entry;
             entry.hwnd = hwnd;
+            entry.affinity_ok = allow_capture_ || cover_detail::apply_affinity(hwnd, false);
+            entry.render_failed = !session;
             entry.rect = r;
             entry.primary = monitors[i].primary;
             entry.is_live = true;
@@ -912,12 +1011,14 @@ private:
         }
 
         const auto monitors = cover_detail::enumerate_monitor_rects();
+        auto files = image_files(configured_image_, monitors.size());
+        if (files.empty()) return false;
         for (std::size_t i = 0; i < monitors.size(); ++i) {
             const auto& monitor = monitors[i];
             const RECT& rect = monitor.rect;
             const int w = rect.right - rect.left;
             const int h = rect.bottom - rect.top;
-            const auto image = boss_key::monitor_cover_image(configured_image_, i);
+            const auto& image = files[i].path;
             auto bitmap = cover_detail::decode_cover_bitmap(w, h, image);
             if (!bitmap && image != configured_image_) {
                 bitmap = cover_detail::decode_cover_bitmap(w, h, configured_image_);
@@ -936,9 +1037,6 @@ private:
                 destroy_set(windows);
                 return false;
             }
-            if (!allow_capture_) {
-                (void)SetWindowDisplayAffinity(hwnd, 0x11);
-            }
 
             if (!cover_detail::present_cover_bitmap(hwnd, rect, bitmap.get())) {
                 DestroyWindow(hwnd);
@@ -948,10 +1046,12 @@ private:
 
             WindowEntry entry;
             entry.hwnd = hwnd;
+            entry.affinity_ok = allow_capture_ || cover_detail::apply_affinity(hwnd, false);
             entry.rect = rect;
             entry.primary = monitor.primary;
             windows.push_back(std::move(entry));
         }
+        image_files_ = std::move(files);
         return !windows.empty();
     }
 
@@ -1075,13 +1175,15 @@ private:
             }
         }
         if (msg == WM_PAINT && self) {
-            if (auto* win = self->find_window(hwnd); win && win->is_live && win->live) {
+            if (auto* win = self->find_window(hwnd); win && win->is_live) {
                 PAINTSTRUCT ps{};
-                BeginPaint(hwnd, &ps);
+                const HDC dc = BeginPaint(hwnd, &ps);
                 const bool log_perf = BossPerfLogger::instance().enabled() &&
                     BossPerfLogger::instance().ms_since_activation() < 30000.0;
                 const double tp0 = log_perf ? qpc_now_ms() : 0.0;
-                win->live->paint();
+                win->render_failed = !win->live || !win->live->paint();
+                if (win->render_failed && dc)
+                    FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
                 if (log_perf) {
                     const double pdt = qpc_now_ms() - tp0;
                     if (pdt > 40.0) {
@@ -1200,6 +1302,17 @@ private:
                 return 0;
             }
         }
+        // Our foreground WinEvent hook skips this process. Handle Alt+Tab and
+        // automatic reactivation here, before the first key can be discarded.
+        if (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE && !HIWORD(wp) &&
+            self && self->active_ && !self->internal_hide_) {
+            if (auto* win = self->find_window(hwnd); win && win->live) {
+                win->yielded = false;
+                self->focus_return_until_ = 0;
+                SetFocus(hwnd);
+                return 0;
+            }
+        }
         if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) {
             if (self && self->active_ && !self->internal_hide_ && hwnd != self->primary_hwnd() &&
                 cover_detail::is_taskbar_window(reinterpret_cast<HWND>(lp))) {
@@ -1234,11 +1347,13 @@ private:
         }
         windows_.clear();
         active_ = false;
+        focus_return_until_ = 0;
         internal_hide_ = false;
     }
 
     std::vector<WindowEntry> windows_;
     std::filesystem::path configured_image_;
+    std::vector<ImageFile> image_files_;
     boss_key::CoverStyle cover_style_ = boss_key::CoverStyle::live;
     boss_key::LiveSceneKind configured_live_scene_ = boss_key::LiveSceneKind::auto_cycle;
     boss_key::LiveSceneKind current_live_scene_ = boss_key::LiveSceneKind::tmux_sre;
@@ -1249,6 +1364,9 @@ private:
     UINT live_timer_interval_ms_ = 0u;
     bool active_ = false;
     bool internal_hide_ = false;
+    bool rebuild_failed_ = false;
+    ULONGLONG focus_return_until_ = 0;
+    ULONGLONG last_rebuild_ms_ = 0;
     bool allow_capture_ = false;
     ULONG_PTR gdiplus_token_ = 0;
     bool gdiplus_started_ = false;
@@ -1268,9 +1386,11 @@ public:
 
     void set_capture_allowed(bool allow_capture) noexcept {
         allow_capture_ = allow_capture;
-        if (hwnd_) {
-            (void)SetWindowDisplayAffinity(hwnd_, allow_capture ? 0u : 0x11u);
-        }
+        if (hwnd_) affinity_ok_ = cover_detail::apply_affinity(hwnd_, allow_capture);
+    }
+
+    [[nodiscard]] bool affinity_error() const noexcept {
+        return visible_ && !affinity_ok_;
     }
 
     void show(HINSTANCE instance, bool allow_capture) {
@@ -1300,13 +1420,11 @@ public:
                 wc.lpszClassName, L"", WS_POPUP, x, y, 3, 3,
                 nullptr, nullptr, instance, nullptr);
             if (!hwnd_) return;
-            if (!allow_capture_) {
-                (void)SetWindowDisplayAffinity(hwnd_, 0x11);
-            }
+            affinity_ok_ = allow_capture_ || cover_detail::apply_affinity(hwnd_, false);
             // #E11D48 (225, 29, 72) in ARGB
             (void)cover_detail::present_solid_argb_rect(hwnd_, x, y, 3, 3, 0xFFE11D48u);
         } else if (affinity_changed) {
-            (void)SetWindowDisplayAffinity(hwnd_, allow_capture_ ? 0u : 0x11u);
+            affinity_ok_ = cover_detail::apply_affinity(hwnd_, allow_capture_);
         }
 
         SetWindowPos(hwnd_, HWND_TOPMOST, x, y, 3, 3, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -1336,6 +1454,7 @@ public:
 private:
     HWND hwnd_ = nullptr;
     bool visible_ = false;
+    bool affinity_ok_ = true;
     bool allow_capture_ = false;
 };
 

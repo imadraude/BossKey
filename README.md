@@ -10,7 +10,7 @@
 
 - **Instant Process Hiding:** Hides all visible windows of the current foreground process while protecting Windows shell windows (`Shell_TrayWnd`, `Progman`, `WorkerW`) and BossKey's own UI.
 - **Four Cover Modes:**
-  - **Hybrid (default):** Brings a running work app to the foreground in priority order. If none can take the foreground, it shows the graphical cover.
+  - **Hybrid (default)** looks for a work window on the active application's monitor in priority order. It shows the graphical cover if the work window is unavailable, closed, minimized or moved to another monitor.
   - **App only:** Switches to a matching work window without displaying an image overlay.
   - **Image only:** The cover leaves space for the primary taskbar and fills secondary monitors. After switching from a fullscreen game, BossKey checks the taskbar for up to three seconds while the primary cover has focus. Windows auto-hide settings stay unchanged.
   - **Disabled:** Hides the active process and manages audio/media without showing a cover.
@@ -18,7 +18,7 @@
 - **64 interactive workspace scenes.** BossKey can cycle through the scenes or keep one selected. On a second monitor it shows a companion scene.
 - **Scene consoles.** Press the backtick key to open the simulated console for the active scene. Demo typing is enabled by default. Press F6 to switch to manual input, Tab for a suggested command, or Enter to run the current command.
 - **Custom cover image.** Choose a file or capture your desktop in Settings. Use filename suffixes such as `_2` and `_3` for secondary monitors.
-- **Core Audio Mute & Restore:** Mutes all active playback and capture (microphone) endpoints while leaving already-muted devices untouched, and restores their previous state on toggle back.
+- **Audio and microphones.** BossKey mutes active playback and recording devices. It checks again after Windows reports a device change and every two seconds while active. A new microphone may transmit audio until the check completes. BossKey restores only devices it muted.
 - **Media Auto-Pause (GSMTC):** Asynchronously pauses active WinRT media sessions (Edge, Chrome, Spotify, media players) on a dedicated MTA thread and resumes them when restored.
 - **Game Auto-Pause (optional):** Choose between **Esc key** (sends a clean hardware scan code `Esc` before masking the screen) or **Process freeze** (0% CPU via Windows 10/11 `JobObjectFreezeInformation` so `win32k` natively skips frozen overlay input hooks with ~0.1 ms latency, with automatic fallback to `NtSuspendProcess` and crash recovery in `boss_recovery.ini`).
 - **Stealth Indicator & Capture Protection:** Optional 3×3 px bottom-right corner indicator when active, plus `SetWindowDisplayAffinity` screen-capture exclusion enabled by default (`CaptureProtection=1`).
@@ -35,6 +35,7 @@
 
 - `AltGr` (`Left Ctrl + Right Alt`), `Left Alt + Right Alt`, and synthetic/injected keystrokes (`LLKHF_INJECTED`) are ignored.
 - A 400 ms cooldown prevents accidental double-toggles.
+- Hiding works immediately even while you hold a movement key. To restore, release other keys, then press and release Ctrl and Alt on the same side of one keyboard. An extra key cancels the restore gesture.
 
 ### System Tray
 
@@ -43,6 +44,8 @@
   - **Налаштування** — Open Settings
   - **Відновити вікна та звук** — Restore hidden windows, audio, and media. Select this again to retry a failed restoration.
   - **Вийти** — Restore active state (if engaged) and exit
+
+If a window remains hidden after a restart, select **Відновити вікна та звук** in the tray. BossKey keeps pending actions in `boss_recovery.ini`. If the file is damaged, BossKey makes a copy with `.damaged-` in its name before writing new recovery data.
 
 ## Configuration (`boss_key.ini`)
 
